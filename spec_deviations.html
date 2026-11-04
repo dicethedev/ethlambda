@@ -8,7 +8,7 @@
 
         <!-- Custom HTML head -->
 
-        <meta name="description" content="Minimalist, fast and modular implementation of the Lean Ethereum client written in Rust">
+        <meta name="description" content="Minimalist, fast and modular implementation of a Beacon Chain and Lean Chain client written in Rust">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fa33901c.js";
+            window.path_to_searchindex_js = "searchindex-5c34d081.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-7b7e66e6.js"></script>
+        <script src="toc-dd44a827.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -180,10 +180,22 @@
                 <div id="mdbook-content" class="content">
                     <main>
                         <h1 id="spec-deviations"><a class="header" href="#spec-deviations">Spec Deviations</a></h1>
-<p>ethlambda diverges from the <a href="https://github.com/leanEthereum/leanSpec">leanSpec</a>
-reference in a few places, mainly for performance reasons. This page lists those
-deviations; each will be fleshed out with rationale, implementation notes, and
-trade-offs over time.</p>
+<p>ethlambda diverges from its reference specifications in a few places. This page
+lists those deviations; each will be fleshed out with rationale, implementation
+notes, and trade-offs over time.</p>
+<p>There are two references, because this repository builds for two chains. The
+lean node is measured against <a href="https://github.com/leanEthereum/leanSpec">leanSpec</a>,
+and its deviations below are mainly for performance. The beacon node is
+measured against <a href="https://github.com/ethereum/consensus-specs">consensus-specs</a>
+and the <a href="https://github.com/ethereum/beacon-APIs">Beacon API</a>, and the validator
+client against consensus-specs and the
+<a href="https://github.com/ethereum/keymanager-APIs">keymanager API</a>. Their deviations
+are scope decisions rather than optimizations.</p>
+<blockquote>
+<p><strong>Read the validator client’s deviation before running it with real keys.</strong>
+It is the only entry on this page that can cost you money rather than
+performance.</p>
+</blockquote>
 <h2 id="asynchronous-signature-aggregation-with-an-early-start-and-an-early-stop"><a class="header" href="#asynchronous-signature-aggregation-with-an-early-start-and-an-early-stop">Asynchronous signature aggregation with an early start and an early stop</a></h2>
 <p>Aggregation runs off the main BlockChainServer actor loop, may start before its
 interval, and stops early once it runs out of time.</p>
@@ -205,12 +217,626 @@ target-slot order as they are scanned.</p>
 <li><strong>Equivalence:</strong> both produce a valid block. ethlambda front-loads the attestations that advance justification and finality, and within those tiers prefers the <em>newest</em> target where leanSpec takes the <em>oldest</em>; combined with the smaller default budget, an older entry can be outranked by newer ones round after round, so which votes reach peers through blocks differs even though every block stays valid. The smaller budget yields smaller blocks and lower build times.</li>
 <li><strong>Upstream status:</strong> the tiered strategy is proposed upstream as leanSpec <a href="https://github.com/leanEthereum/leanSpec/pull/1149">PR #1149</a> (open at the time of writing), so this deviation may converge; the recursive-merge collapse follows leanSpec #510.</li>
 </ul>
+<h2 id="the-validator-client-keeps-no-slashing-protection-record"><a class="header" href="#the-validator-client-keeps-no-slashing-protection-record">The validator client keeps no slashing-protection record</a></h2>
+<p><code>ethlambda validator</code> signs attestations and blocks without recording what it
+has signed. It cannot detect that a previous run, or another client holding the
+same keys, already signed.</p>
+<ul>
+<li><strong>The specification:</strong> <a href="https://eips.ethereum.org/EIPS/eip-3076">EIP-3076</a>
+defines an interchange format and the conditions a validator client must never
+violate. For attestations: signing two <em>distinct</em> attestations with the same
+target epoch (a double vote), and signing one whose source and target surround
+or are surrounded by another’s. For blocks: signing two distinct ones for the
+same slot. Enforcing any of them requires a durable record, written before the
+signature leaves the process.</li>
+<li><strong>ethlambda:</strong> there is no such record and no store to hold one. This is a
+deliberate scope decision for the client’s first phase, not an oversight.</li>
+<li><strong>What partially covers it:</strong> two in-memory guards, one per message kind.
+<code>crate::attestation_guard::AttestationGuard</code> refuses to sign a second
+conflicting attestation for a validator <em>within one run</em>, using EIP-3076’s
+minimal rule (the target must advance, the source must not regress).
+<code>crate::proposal_guard::ProposalGuard</code> does the same for blocks, with the
+minimal rule for those (the slot must strictly advance). Between them they
+close the shapes reachable through ordinary operation: a backward wall-clock
+step, or a duty schedule replaced mid-epoch. Both are held in memory only, so
+a restart empties them and neither knows anything about any other process.</li>
+<li><strong>Gloas messages:</strong> a gloas proposer also signs an execution payload
+envelope, and a payload timeliness committee member signs a payload
+attestation. Neither is slashable, so neither has a guard. An envelope is
+published once per proposal, right after its block, and a failure to publish it
+is logged at error and counted without failing the proposal. A PTC vote has an
+in-memory dedup of <code>(validator, slot)</code> pairs recorded at signing time
+(<code>PayloadAttestationService</code>), so a duty abandoned between signing and
+submission is lost rather than re-signed. It is emptied by a restart and says
+nothing about another process, so it is not slashing protection either: a
+second, different vote for one slot is equivocation that peers penalize in
+gossip, not a slashing.</li>
+<li><strong>Why a proposer slashing is the worse of the two:</strong> a double vote needs a
+second validator’s attestation to be caught. Two signed block headers for one
+slot are the whole of the evidence on their own.</li>
+<li><strong>What is therefore not covered:</strong> restarting into a state where the chain has
+moved, and running these keys in two places at once. Both can produce a
+slashable double vote or a double proposal, and nothing in this client will
+stop them.</li>
+<li><strong>Keymanager consequences:</strong> <code>DELETE /eth/v1/keystores</code> must return an
+EIP-3076 interchange. This client returns a well-formed but empty one whose
+<code>genesis_validators_root</code> is deliberately all-zero, so a conformant importer
+rejects it outright rather than trusting an empty history that was never
+recorded. <code>POST</code> accepts the <code>slashing_protection</code> field and ignores it, with
+a server-side warning. A key migrated in or out through this API does not
+carry its history.</li>
+<li><strong>Operationally:</strong> do not run these keys in any other client while this one
+runs, and treat a restart as an event that needs the same care a manual key
+move would. The client warns about this at startup on every run.</li>
+</ul>
+<h2 id="builder-bids-gossip-and-api-only-no-builder-api"><a class="header" href="#builder-bids-gossip-and-api-only-no-builder-api">Builder bids: gossip and API only (no builder API)</a></h2>
+<p>A gloas proposer served by this node can take a builder’s bid from gossip or
+from the Beacon API, and no other way.</p>
+<ul>
+<li><strong>The specification:</strong> a gloas proposer may take a builder’s signed bid
+(<code>SignedExecutionPayloadBid</code>, from gossip or a builder API) instead of building
+its own payload. <code>produceBlockV4</code> takes a <code>BuilderConfig</code> (<code>min_bid</code>,
+<code>builder_boost_factor</code>, <code>builders</code>) to steer that choice.</li>
+<li><strong>ethlambda:</strong> bids seen on <code>execution_payload_bid</code> or posted to
+<code>POST /eth/v1/beacon/execution_payload_bids</code> are pooled, and <code>produceBlockV4</code>
+compares the best one with the local build under the top-level <code>min_bid</code> and
+<code>builder_boost_factor</code>: the bid must reach <code>min_bid</code>, and wins when
+<code>builder_boost_factor * bid_value &gt; local_value / 10^7</code> (in Gwei against Wei,
+so a factor of 100 is parity). The local build wins a tie, and
+<code>shouldOverrideBuilder</code> from the execution client is honored. With no
+execution client, or a failed local build, the best viable bid is taken.</li>
+<li><strong>What it does not do:</strong> the <code>builders</code> entries are decoded and ignored, so
+no builder is asked for a bid over HTTP and no <code>Eth-Builder-Url</code> is returned.
+Gossip bids are not filtered by <code>builder_pubkeys</code> either, since the Beacon API
+puts that list on each entry and it governs only that entry’s own bid.
+<code>Eth-Consensus-Block-Value</code> stays <code>0</code>, because the consensus reward is not
+computed.</li>
+<li><strong>A bid win returns no envelope.</strong> The block commits to the builder’s bid, the
+builder reveals the payload, and nothing is cached for
+<code>GET .../execution_payload_envelopes</code>, so that endpoint answers <code>404</code> and
+<code>Eth-Execution-Payload-Included</code> is <code>false</code>. The node never signs or
+publishes an envelope for such a block, and the proposer-signed
+self-build envelope is refused for it, since its <code>builder_index</code> differs from
+the bid’s.</li>
+<li><strong>Why:</strong> gossip and API bids need only a pool and the gossip rules. A builder
+API client is a separate crate with its own failure modes and timeouts, and
+is left for a later phase.</li>
+</ul>
+<h2 id="fee-recipient-and-gas-target-come-from-proposer-preferences-with-fallbacks"><a class="header" href="#fee-recipient-and-gas-target-come-from-proposer-preferences-with-fallbacks">Fee recipient and gas target come from proposer preferences, with fallbacks</a></h2>
+<ul>
+<li><strong>The specification:</strong> the payload is built toward the <code>target_gas_limit</code> of
+the proposer’s <code>SignedProposerPreferences</code>, which also names the fee
+recipient builders must pay, and <code>bid.gas_limit</code> must be compatible with the
+target (<code>is_gas_limit_target_compatible</code>).</li>
+<li><strong>ethlambda:</strong> the self-build reads the signed preferences for
+<code>(slot, dependent_root)</code> that name the proposer, from gossip or the Beacon API.
+The fee recipient is theirs, else <code>prepare_beacon_proposer</code>’s, else zero with
+a warning. The target gas limit is theirs, else the <code>gas_limit</code> of
+<code>latest_execution_payload_bid</code> of the state being built on, so the execution
+client holds the gas limit where it is.</li>
+<li><strong>Equivalence:</strong> the bid is built from the payload the execution client
+returns, so <code>bid.gas_limit</code> is whatever that payload carries and is always
+consistent with the block. A proposer that wants the limit to move without
+preferences cannot say so through this node: it follows the previous block’s.</li>
+</ul>
+<h2 id="bid-and-preference-gossip-never-queues"><a class="header" href="#bid-and-preference-gossip-never-queues">Bid and preference gossip never queues</a></h2>
+<ul>
+<li><strong>The specification:</strong> several rules say the message “MAY be queued”: an
+unknown parent block, an unimported parent, an unseen dependent block.</li>
+<li><strong>ethlambda:</strong> every one of them is IGNORE. A bid or preferences message that
+names a block or state this node lacks is dropped, never parked, so a burst
+of them holds no memory and nothing is replayed later.</li>
+<li><strong>Why:</strong> both topics are only useful for the next slot or two, and a bid that
+arrives after its parent was imported would be stale by the time a replay ran.
+A proposer that missed a message builds locally.</li>
+</ul>
+<h2 id="bid-gossip-judges-against-the-recorded-head-and-cached-states"><a class="header" href="#bid-gossip-judges-against-the-recorded-head-and-cached-states">Bid gossip judges against the recorded head and cached states</a></h2>
+<ul>
+<li><strong>The specification:</strong> <code>validate_execution_payload_bid_gossip</code> reads
+<code>get_head(store)</code>, <code>store.block_states[parent]</code> and the parent state advanced
+with <code>process_slots</code> to the bid’s slot.</li>
+<li><strong>ethlambda:</strong> the head node is the one the chain actor recorded
+(<code>Store::head</code> and <code>head_payload_status</code>), with a fresh <code>get_head_node</code> walk
+only when no status is recorded. The dependent root is read from the parent
+state’s <code>block_roots</code>, which the lookahead rule keeps in range. The parent
+state stands in for the advanced one when the bid is in the parent’s own
+epoch, since gloas’s <code>process_slot</code> touches none of <code>builders</code>,
+<code>finalized_checkpoint</code>, <code>builder_pending_*</code>, <code>fork</code> or
+<code>latest_execution_payload_bid</code>, which are all the later rules read. Across an
+epoch the cached <code>CheckpointState</code> of the bid’s epoch is used and filled, the
+same entry attestation target states use. A state that is not cached is
+IGNORE and is never rebuilt from disk.</li>
+<li><strong>Why:</strong> gossip verdicts are waited on by gossipsub, and the state cache holds
+32 states, so a spec-literal read of a parent about an epoch old would miss
+often. The head record and the equivalence above give the same verdict
+without a replay.</li>
+</ul>
+<h2 id="known-execution-payloads-are-gossip-accepted-or-self-published-envelopes-only"><a class="header" href="#known-execution-payloads-are-gossip-accepted-or-self-published-envelopes-only">Known execution payloads are gossip-accepted or self-published envelopes only</a></h2>
+<ul>
+<li><strong>The specification:</strong> <code>seen.execution_payloads</code> holds a payload for every
+envelope accepted from gossip.</li>
+<li><strong>ethlambda:</strong> the known payloads are the market’s, a 256-entry LRU filled by
+envelopes that passed gossip validation and by envelopes this node publishes
+(gossip never echoes a node’s own messages). They are not persisted, and an
+envelope that was queued and verified later, or fetched by request and
+response, does not count. After a restart bids on a pre-restart payload are
+IGNORE until new envelopes arrive.</li>
+<li><strong>Exception:</strong> a pre-gloas parent’s own payload counts as known, with its
+execution payload header’s gas limit, see the fork boundary entry below.</li>
+</ul>
+<h2 id="proposer-preferences-are-judged-off-cached-states-only"><a class="header" href="#proposer-preferences-are-judged-off-cached-states-only">Proposer preferences are judged off cached states only</a></h2>
+<ul>
+<li><strong>The specification:</strong> the lookahead is read from
+<code>store.block_states[dependent_root]</code> advanced to the epoch before the
+proposal’s.</li>
+<li><strong>ethlambda:</strong> the cached head state is used when it shares the dependent root
+and is in the epoch before the proposal’s or the proposal’s own (the whole
+canonical case), else the cached <code>CheckpointState</code> of the epoch before the
+proposal’s, else IGNORE. Nothing is rebuilt from disk.</li>
+<li><strong>Why:</strong> a dependent block about an epoch old is usually out of the 32-state
+cache, so reading it would IGNORE most honest preferences.</li>
+</ul>
+<h2 id="the-fulu-to-gloas-boundary-for-bids-and-preferences"><a class="header" href="#the-fulu-to-gloas-boundary-for-bids-and-preferences">The fulu-to-gloas boundary for bids and preferences</a></h2>
+<ul>
+<li><strong>The specification:</strong> says nothing about a parent that is not a gloas block.</li>
+<li><strong>ethlambda:</strong> a pre-gloas parent’s payload counts as known, with its header’s
+<code>gas_limit</code>. A pre-gloas head’s payload hashes come from its payload header,
+and a bid is compatible with it when it builds on that head and its payload.
+The builder-exit check is skipped for a pre-gloas parent, which carries no
+envelope.</li>
+<li><strong>Preference signatures</strong> are accepted under the lookahead state’s own
+<code>DOMAIN_PROPOSER_PREFERENCES</code> domain (the specification’s), the fork version of
+the epoch before the proposal’s, or the proposal epoch’s. They coincide outside
+the first epoch of a fork. Lighthouse signs with the proposal epoch’s version
+and the specification gives the earlier one, so accepting both avoids
+rejecting an honest client’s messages around the gloas upgrade.</li>
+<li><strong>Consequence:</strong> builders onboarded at the fork are inactive until their
+deposit epoch is finalized, so gossip bids are rejected for the first epochs of
+gloas and <code>produceBlockV4</code> self-builds.</li>
+</ul>
+<h2 id="beacon-api-answers-for-bids-and-preferences"><a class="header" href="#beacon-api-answers-for-bids-and-preferences">Beacon API answers for bids and preferences</a></h2>
+<ul>
+<li><strong>An IGNORE verdict is a <code>400</code>,</strong> the same as a REJECT, because the API has no
+separate status for it. The message names the verdict and the reason, such as
+<code>ignore: preferences_unseen</code>.</li>
+<li><strong>An identical resubmission is a <code>200</code></strong> and is not published again.</li>
+<li><strong>The prose and the rules disagree</strong> on a mismatched fee recipient or gas
+limit: the Beacon API text says the bid is rejected, while consensus-specs
+IGNOREs it. ethlambda follows consensus-specs.</li>
+<li><strong><code>Eth-Consensus-Version</code> may be absent</strong> on the bid and preferences posts. If
+present it must name a gloas-compatible fork.</li>
+</ul>
+<h2 id="no-minimum-bid-increment-or-rate-limit"><a class="header" href="#no-minimum-bid-increment-or-rate-limit">No minimum bid increment or rate limit</a></h2>
+<ul>
+<li><strong>The specification:</strong> a note says implementations SHOULD guard against
+builders spamming bids with minimal increments, for example with a minimum
+threshold or by forwarding only the best bid at intervals.</li>
+<li><strong>ethlambda:</strong> neither is implemented. Spam is bounded by one bid per builder
+per <code>(slot, parent_hash, parent_root)</code>, a strictly higher value than the best
+seen, a funded active registered builder with a valid signature, a cap on keys
+per slot and on bids pooled per parent, and a separate permit pool for
+validating them. A configurable minimum increment is a follow-up.</li>
+</ul>
+<h2 id="skip_randao_verification-is-ignored"><a class="header" href="#skip_randao_verification-is-ignored"><code>skip_randao_verification</code> is ignored</a></h2>
+<ul>
+<li><strong>The specification:</strong> <code>produceBlockV4</code>’s <code>skip_randao_verification</code> lets a
+caller skip the node’s check of <code>randao_reveal</code>; when it is set, the reveal
+must be the point at infinity.</li>
+<li><strong>ethlambda:</strong> the parameter is accepted and not honored. The block’s state
+root comes from running it through the state transition, which verifies the
+reveal, so the endpoint checks the reveal against the slot’s proposer up front
+and answers <code>400</code> (<code>invalid randao_reveal</code>) for one that does not verify,
+infinity included.</li>
+<li><strong>Consequence:</strong> a caller cannot get a block without a real reveal. Every
+caller this client knows of (including its own validator client) sends one.</li>
+</ul>
+<h2 id="a-pre-gloas-head-counts-as-full-in-attestation_dataindex"><a class="header" href="#a-pre-gloas-head-counts-as-full-in-attestation_dataindex">A pre-gloas head counts as FULL in <code>attestation_data.index</code></a></h2>
+<ul>
+<li><strong>The specification:</strong> at a gloas slot <code>data.index</code> is <code>0</code> when the attested
+block is from the attestation’s own slot, and otherwise <code>0</code> for an <code>EMPTY</code> and
+<code>1</code> for a <code>FULL</code> payload status in the validator’s fork choice. It does not say
+which a pre-gloas block is.</li>
+<li><strong>ethlambda:</strong> at a gloas slot <code>data.index</code> is <code>0</code> when the head block is from
+the requested slot, <code>1</code> when fork choice holds the head’s payload as FULL
+(<code>Store::head_payload_status</code>, or one <code>get_head_node</code> walk when none is
+recorded), and <code>1</code> for a pre-gloas head, the same boundary rule
+<a href="#the-fulu-to-gloas-fork-choice-boundary">fork choice applies</a>. So the first
+gloas slots vote for the last fulu block’s payload.</li>
+<li><strong>Why:</strong> the vote should name the node fork choice itself walks to, and
+that rule makes a pre-gloas block’s one node FULL.</li>
+</ul>
+<h2 id="payload_present-is-judged-by-the-envelopes-arrival-time"><a class="header" href="#payload_present-is-judged-by-the-envelopes-arrival-time"><code>payload_present</code> is judged by the envelope’s arrival time</a></h2>
+<ul>
+<li><strong>The specification:</strong> a PTC member sets <code>payload_present</code> when it has
+received the block’s envelope by <code>get_payload_due_ms()</code> into the slot.</li>
+<li><strong>ethlambda:</strong> <code>GET payload_attestation_data</code> compares the time the envelope
+reached the node (<code>Store::beacon_envelope_seen_ms</code>, recorded by the chain
+actor from the arrival time of the envelope, not the time it finished
+verifying; the earliest arrival wins) with the slot’s start plus
+<code>get_payload_due_ms()</code>. An envelope held for its block or columns is
+therefore judged by when it came, as the rule intends. The record lives in
+memory only, pruned with the execution block hash cache.</li>
+<li><strong>Consequence:</strong> a restart forgets it. Only the slot in flight can be wrong
+(a member asked after a restart answers <code>payload_present = false</code> for an
+envelope that arrived before it), and the next slot’s record starts fresh.</li>
+</ul>
+<h2 id="sync-duties-are-not-served-for-a-period-before-the-heads"><a class="header" href="#sync-duties-are-not-served-for-a-period-before-the-heads">Sync duties are not served for a period before the head’s</a></h2>
+<p><code>POST /eth/v1/validator/duties/sync/{epoch}</code> refuses a period before the head
+state’s own with a <code>400</code>. Later periods follow the wall clock, as the Beacon
+API defines: up to the clock’s current period plus one, read from the head or,
+when the head lags a period boundary, from a copy advanced across it.</p>
+<ul>
+<li><strong>Beacon API:</strong> allows any period up to the current one plus one, so an
+earlier period is valid to ask about.</li>
+<li><strong>ethlambda:</strong> the head state carries only <code>current_sync_committee</code> and
+<code>next_sync_committee</code>. Answering an earlier period means loading the state
+at the start of that period, which is what Lighthouse does; Prysm also
+serves it. A validator client only asks about the current and next period,
+so this refuses rather than add a historical state lookup to a duty
+endpoint (<code>sync_duties</code>, <code>crates/net/rpc/src/beacon/validator.rs</code>).</li>
+</ul>
+<h2 id="block_id-cannot-name-genesis-and-state_id-cannot-be-a-state-root"><a class="header" href="#block_id-cannot-name-genesis-and-state_id-cannot-be-a-state-root"><code>block_id</code> cannot name <code>genesis</code>, and <code>state_id</code> cannot be a state root</a></h2>
+<p>Two id forms the Beacon API defines return <code>404</code> here.</p>
+<ul>
+<li><strong><code>genesis</code>, on either id.</strong> <code>Table::BlockRoots</code> is the slot-to-root index
+every slot lookup reads, and <code>Store::update_checkpoints</code> is its only writer.
+That writer computes its delta by walking from the old head to the new one
+(<code>block_root_index_changes</code>, <code>crates/storage/src/store.rs</code>) and returns early
+when the two are the same root, which is exactly the situation at bootstrap:
+<code>Store::init_beacon</code> seeds <code>KEY_HEAD</code> with the anchor. So the anchor’s own
+slot is never written to that index, on either chain, and a
+checkpoint-synced directory has no genesis block to serve in any case.
+<code>BlockId::Genesis</code> refuses outright rather than resolving to the anchor and
+calling that genesis.</li>
+<li><strong>A <code>state_id</code> given as a <code>0x…</code> root.</strong> That id is a <em>state</em> root, and states
+are stored keyed by <strong>block</strong> root (<code>Store::get_state</code>) with no reverse
+index. Refusing is better than answering with a state that is right only when
+the two roots happen to coincide. The refusal names the ids that do work.</li>
+</ul>
+<p><strong>The anchor’s own slot is not among these.</strong> It is missing from <code>BlockRoots</code>
+for the reason above, but it is the slot <code>checkpoint_sync.rs</code> asks a peer for
+immediately after reading that peer’s finalized state, so a <code>404</code> there would
+make this node unusable as a checkpoint-sync source for any client.
+<code>anchored_root_at_slot</code> (<code>crates/net/rpc/src/shared/block_id.rs</code>) covers it: on
+an index miss it tries the roots the store can name (finalized, justified,
+head) and accepts one only when <code>Store::block_entry</code> confirms that root’s block
+really sits at the slot asked for. A slot the store holds nothing at still
+answers <code>404</code>, since no candidate matches.</p>
+<p>This was found by running a mainnet follower and pointing a second one at its
+API: before the fallback existed, the second died with <code>peer served no block at the anchor slot 15265888</code>.</p>
+<h2 id="the-inactivity-leak-check-runs-once-per-epoch-step-not-once-per-validator"><a class="header" href="#the-inactivity-leak-check-runs-once-per-epoch-step-not-once-per-validator">The inactivity-leak check runs once per epoch step, not once per validator</a></h2>
+<p>A state whose finalized checkpoint is past its previous epoch fails epoch
+processing here even where the specification never reaches the failing check.</p>
+<ul>
+<li><strong>ethlambda:</strong> <code>get_finality_delay</code>
+(<code>crates/blockchain/state_transition/src/beacon/helpers/finality.rs</code>) returns
+<code>ArithmeticOverflow</code> when <code>previous_epoch - finalized_checkpoint.epoch</code>
+underflows. From altair on, the inactivity-score update and
+<code>RewardContext::new</code> read the leak flag once, before their loop over
+validators, so either fails whenever the delay does. altair’s
+<code>get_inactivity_penalty_deltas</code> also builds a <code>RewardContext</code>, so it fails
+too. phase0 reads the flag where the specification does.</li>
+<li><strong>consensus-specs:</strong> the subtraction is the same, and a <code>uint64</code> underflow
+makes the transition invalid. But <code>process_inactivity_updates</code> and
+<code>get_flag_index_deltas</code> call <code>is_in_inactivity_leak</code> inside their loops, for
+eligible (and, for rewards, participating) validators only, and altair’s
+<code>get_inactivity_penalty_deltas</code> never calls it. A state where no validator
+reaches the check passes.</li>
+<li><strong>Consequence:</strong> none on a real chain. Justification only finalizes an epoch
+behind the current one, so the finalized epoch never passes the previous
+epoch, and only a crafted pre-state tells the two apart. Lighthouse reads
+the leak once per epoch as well (<code>process_epoch_single_pass</code>), failing on the
+same <code>safe_sub</code>. The randomized equivalence tests keep the finalized epoch
+behind the previous one for this reason: past it, the fast path and the
+specification-shaped reference fail at different points.</li>
+</ul>
+<h2 id="the-fulu-to-gloas-fork-choice-boundary"><a class="header" href="#the-fulu-to-gloas-fork-choice-boundary">The fulu-to-gloas fork-choice boundary</a></h2>
+<p>The gloas fork-choice text describes only a store anchored at a gloas block, so
+it says nothing about a tree that crosses from fulu into gloas, which is the
+tree every live follower holds at the fork epoch.</p>
+<ul>
+<li><strong>The specification:</strong> <code>get_parent_payload_status</code> reads the parent block’s
+execution payload bid, which a fulu parent does not have. Consensus-specs
+issue #5096 asked what a pre-gloas parent should answer and was closed as
+not planned. Pull request #5125 is open, as of this writing, and proposes
+<code>PENDING</code>.</li>
+<li><strong>ethlambda:</strong> a pre-gloas block is a single node whose payload status is
+<code>FULL</code>, since its payload ran inside the block and never had an empty branch.
+Concretely, <code>get_parent_payload_status</code> of a gloas block with a pre-gloas
+parent answers <code>FULL</code>; a pre-gloas block’s only child (<code>get_node_children</code>) is
+its <code>FULL</code> node; a vote for one (<code>get_supported_node</code>) supports that node
+whatever its <code>payload_present</code> says; and <code>gloas_get_ancestor</code> stepping onto
+one lands on <code>FULL</code>. Its payload also counts as verified, timely and available
+(<code>is_payload_verified</code>, <code>payload_timeliness</code>, <code>payload_data_availability</code>), so
+the first gloas block passes <code>on_block</code> and an <code>index == 1</code> vote for the last
+fulu block passes <code>validate_on_attestation</code>.</li>
+<li><strong>Which rules the head uses:</strong> <code>get_head_node</code> runs one bottom-up walk for
+every fork, and the current slot’s fork, not the head block’s or the
+justified checkpoint’s, selects its two fork-dependent rules. From
+<code>GLOAS_FORK_EPOCH</code> on, blocks carry the payload dimension their bids give
+them and the proposer boost is gated by <code>should_apply_proposer_boost</code>; before
+it, every block is a single full node and the boost applies whenever it is
+set. <code>compute_head</code> and <code>gloas_get_head</code> are the references the walk is
+tested against.</li>
+<li><strong>Other clients:</strong> Lodestar and Prysm also treat a pre-gloas parent as
+<code>FULL</code>. Lighthouse (v8.2.2) answers <code>EMPTY</code> for a pre-gloas parent, although
+#5125 describes its handling as <code>PENDING</code>.</li>
+<li><strong>Consequence:</strong> if #5125 lands, only the answers above change, and each is
+named in the header comment of <code>fork_choice.rs</code>’s gloas section.</li>
+</ul>
+<h2 id="the-gloas-head-tolerates-state-the-specification-asserts-on"><a class="header" href="#the-gloas-head-tolerates-state-the-specification-asserts-on">The gloas head tolerates state the specification asserts on</a></h2>
+<p>Three places in the gloas head read something the specification would abort on,
+because a live node holds gaps a fixture tree never has. Each is marked
+“Implementation choice, not spec text” at its definition. The head the node
+runs is <code>walk_head</code> (through <code>get_head_node</code>) over the weights of
+<code>compute_node_weights</code>; the spec-literal references carry the same tolerances so
+that the tests compare like with like.</p>
+<ul>
+<li><strong>Pruned votes</strong> (<code>compute_node_weights</code>; in the references,
+<code>get_attestation_score</code>, and through it <code>is_head_weak</code> and
+<code>is_parent_strong</code>, the latter reached from <code>get_proposer_head</code>). A vote
+for a root missing from the block index contributes nothing, where
+<code>get_ancestor</code> would raise. Pruning removes only entries below the finalized
+slot, and every root scored is indexed at or above it, so such a vote cannot
+descend from the scored root and the specification’s own contribution for it
+is zero too.</li>
+<li><strong>Unknown voters</strong> (<code>compute_node_weights</code>; <code>gloas_get_attestation_score</code> in
+the reference). A vote for a root the store never held is skipped, where
+<code>get_supported_node</code> would raise, so one stale voter cannot abort a head
+computation. The walk drops a block pruned from the index but still in the
+store the same way, with the pruned votes above; the reference does not skip
+it, and its vote walks the block table and contributes nothing.</li>
+<li><strong>Missing timeliness</strong> (<code>should_apply_proposer_boost</code>). A candidate with no
+<code>block_timeliness</code> entry reads as not timely by either deadline, where the
+specification indexes the entry directly. A gloas block’s entry is persisted
+(<code>Table::BlockTimeliness</code>) and reloaded on resume; a pre-gloas block’s is in
+memory only, so a restart empties it. The reading can only miss withholding a boost from an
+early equivocation, never withhold one wrongly.</li>
+<li><strong>Equivalence:</strong> each is the specification’s answer wherever the specification
+has one; they differ only where it would have raised.</li>
+</ul>
+<h2 id="the-envelope-check-reads-the-cached-state-root"><a class="header" href="#the-envelope-check-reads-the-cached-state-root">The envelope check reads the cached state root</a></h2>
+<p><code>verify_execution_payload_envelope</code> compares <code>envelope.beacon_block_root</code> with
+the root of the state’s latest block header.</p>
+<ul>
+<li><strong>The specification:</strong> sets <code>header.state_root = hash_tree_root(state)</code> on a
+copy of the header. That is exact for a state fresh out of block processing,
+whose <code>latest_block_header.state_root</code> is still zero.</li>
+<li><strong>ethlambda:</strong> uses <code>BeaconState::compute_state_root</code>. The function’s caller
+hands it a stored state, and this repository writes the real root into that
+header field as soon as the block’s transition returns. Hashing such a state
+would hash a header whose <code>state_root</code> is already set, a different value from
+the one the header committed to, and every stored state’s envelope would fail.
+<code>compute_state_root</code> returns the cached value only while the state is still
+at that block’s slot and the field is set, and hashes otherwise, so both
+shapes give the same root.</li>
+<li><strong>Equivalence:</strong> the same check, on both kinds of state.</li>
+</ul>
+<h2 id="the-attestation-deadline-takes-the-epoch-that-picks-the-forks-rule"><a class="header" href="#the-attestation-deadline-takes-the-epoch-that-picks-the-forks-rule">The attestation deadline takes the epoch that picks the fork’s rule</a></h2>
+<ul>
+<li><strong>The specification:</strong> <code>get_attestation_due_ms()</code> takes no argument, and
+gloas replaces it with a function that reads <code>ATTESTATION_DUE_BPS_GLOAS</code>.</li>
+<li><strong>ethlambda:</strong> one <code>get_attestation_due_ms(epoch, config)</code>
+(<code>fork_choice.rs</code>) that reads the basis points of the fork <code>epoch</code> falls in
+(<code>ForkRules::of</code>), so both sides of the fulu-to-gloas boundary share it.</li>
+<li><strong>Equivalence:</strong> the same deadline for every slot, since the epoch is the
+one the specification’s own per-fork function would have been selected for.</li>
+</ul>
+<h2 id="the-head-is-one-bottom-up-walk-not-the-specifications-per-node-get_weight"><a class="header" href="#the-head-is-one-bottom-up-walk-not-the-specifications-per-node-get_weight">The head is one bottom-up walk, not the specification’s per-node <code>get_weight</code></a></h2>
+<p>The specification’s gloas <code>get_head</code> calls <code>get_weight</code> for every candidate
+node, and each call walks every latest message and every ancestor step.</p>
+<ul>
+<li><strong>ethlambda:</strong> <code>get_head_node</code> computes every node’s attestation score in one
+pass over the latest messages and one over the blocks (highest slot first),
+folding each block’s total into the payload node of its parent that it builds
+on, then descends from the justified checkpoint over that table. The proof
+that the fold equals <code>get_attestation_score</code> for every node, from
+<code>is_ancestor</code>’s definition, is in the <code>fork_choice.rs</code> section “The head
+computation”. The proposer boost is added along the boosted block’s chain
+after <code>should_apply_proposer_boost</code> has read the parent’s score from the same
+table, so that gate no longer re-walks the votes either.</li>
+<li><strong>Few decodes:</strong> a block’s fork and parent payload status are recorded as a
+<code>BlockPayloadLink</code> when <code>on_block</code> imports it, and the head’s slot reads
+come from the block index, so a head computation decodes no block in the
+ordinary case. Two cases still decode. A block imported before a restart has
+no entry (the scratch is in memory), and the walk derives it once by
+decoding the block and its parent and records it; the actor does the same for
+each new finalized root before pruning links. And a weak boosted-block parent
+from the previous slot scans same-slot candidates for an early equivocation,
+which needs their proposer indexes; that scan is rare and bounded by the
+candidates at one slot.</li>
+<li><strong>Bounded at the finalized block:</strong> vote placement, the fold and the boost
+chain stop at the least of the finalized block’s slot, the justified block’s
+slot and the boosted block’s parent’s slot, which on a live node is the
+finalized block’s. The other two terms make the bound safe without assuming
+that the justified block and the boosted block’s parent are at or above the
+finalized block. Finality pruning drops the block index rows below the
+finalized block’s own slot, so on a live node the index already starts
+there; the bound holds the walk to that window whatever the index still
+keeps below it. Links below the finalized block are pruned because nothing
+reads them.</li>
+<li><strong>No boost outside the justified subtree:</strong> the specification evaluates
+<code>should_apply_proposer_boost</code> whenever a boost root is set. The walk skips
+the boost, gate included, when the boosted block is not under the justified
+root: the boost reaches only that block’s ancestors, none of which the
+descent compares, so the head is the same. It also keeps the gate from
+reading a parent that finality pruning removed after the boost was set,
+which would otherwise fail the head computation until the next slot.</li>
+<li><strong>Cost:</strong> work is proportional to the latest messages plus the indexed
+blocks at or above the finalized block, the unfinalized window. The
+spec-literal form is proportional to the messages times the
+candidate nodes, with block decodes at each ancestor step and for each voter,
+which would wedge the chain actor on a large tree.</li>
+<li><strong>Equivalence:</strong> the walk names the head and gives every node at or above the
+finalized block the weight the specification’s <code>get_head</code> and <code>get_weight</code>
+do, wherever they do not raise; the tolerances above are the only
+differences. The fixture harness checks the head at every <code>head</code> step and
+every viable leaf’s weight, and a seeded randomized test checks both over
+trees that cross the fork boundary.</li>
+<li><strong>Why still tested against the spec-literal form:</strong> <code>gloas_get_head</code> and
+<code>gloas_get_weight</code> remain, as the references the walk is compared with, at
+every <code>head</code> check of every fork-choice fixture and on randomized trees;
+<code>compute_head</code> is the pre-gloas reference.</li>
+</ul>
+<h2 id="the-committee-fraction-leaves-slashed-validators-out-ahead-of-the-pinned-release"><a class="header" href="#the-committee-fraction-leaves-slashed-validators-out-ahead-of-the-pinned-release">The committee fraction leaves slashed validators out, ahead of the pinned release</a></h2>
+<p>The proposer boost and both reorg thresholds follow a consensus-specs change
+newer than the release the fixtures are pinned to.</p>
+<ul>
+<li><strong>The pinned release (<code>v1.7.0-beta.2</code>):</strong> <code>calculate_committee_fraction</code>
+divides <code>get_total_active_balance</code>, which counts a validator that is slashed
+but still active, and <code>get_proposer_score</code> does the same arithmetic inline.</li>
+<li><strong>ethlambda:</strong> both divide the total balance of the active, unslashed
+validators, as consensus-specs #5679 does (first released in
+<code>v1.7.0-beta.4</code>). Fork choice weighs no vote from a slashed validator, so
+during a mass slashing a boost sized against their stake outweighs a larger
+share of the votes that still count, which makes a reorg easier. The
+<code>JustifiedBalances</code> snapshot carries that total (<code>total_balance</code>)
+beside each validator’s raw effective balance,
+which <code>is_head_weak</code> still adds back for equivocators in the head slot’s
+committees, slashed or not.</li>
+<li><strong>Other clients:</strong> Lighthouse’s <code>JustifiedBalances::from_justified_state</code>
+already sums active, unslashed validators only.</li>
+<li><strong>Consequence:</strong> none while no active validator in the justified state is
+slashed. No <code>v1.7.0-beta.2</code> fork-choice fixture distinguishes the two: the
+one that slashes validators in its anchor state ticks past the boosted slot
+before it checks the head. Remove this entry when the pin reaches
+<code>v1.7.0-beta.4</code>.</li>
+</ul>
+<h2 id="the-execution-client-judges-a-gloas-payload-before-the-envelope-is-applied"><a class="header" href="#the-execution-client-judges-a-gloas-payload-before-the-envelope-is-applied">The execution client judges a gloas payload before the envelope is applied</a></h2>
+<p><code>verify_execution_payload_envelope</code> asks the execution engine last, as part of
+one boolean function. The follower runs the pure consensus checks first
+(<code>check_execution_payload_envelope</code>: signature, bid, state, data availability),
+then asks the engine with <code>engine_newPayloadV5</code> only about an envelope that
+passed them, and records it with <code>accept_execution_payload_envelope</code>. The
+engine’s part is answered “valid” inside the checks because its answer has
+three outcomes and the specification’s <code>ExecutionEngine</code> has two.</p>
+<ul>
+<li><strong><code>VALID</code>:</strong> applied; the payload is recorded <code>VALID</code>.</li>
+<li><strong><code>SYNCING</code> / <code>ACCEPTED</code>:</strong> applied, since the consensus checks passed and the
+payload is <code>NOT_VALIDATED</code> (<code>optimistic-sync.md</code>); recorded <code>SYNCING</code>, which
+the attestation gossip rules already read as not yet validated. A later
+<code>forkchoiceUpdated</code> <code>VALID</code> for the head, or for a descendant payload, moves
+it and every optimistic payload on that chain to <code>VALID</code>. Unlike a pre-gloas
+block there is no <code>is_optimistic_candidate_block</code> gate: a payload is applied
+to a block the consensus layer already imported, so there is no
+merge-transition poisoning to guard against.</li>
+<li><strong><code>INVALID</code>:</strong> not applied, so the FULL node of the block never exists; the
+payload is recorded <code>INVALID</code>, children held for it are dropped and later
+blocks that name it as their FULL parent are dropped instead of held. The
+block itself and its EMPTY branch stay. <code>latestValidHash</code> can reach further
+back, in which case the first payload after it is condemned the same way
+(<code>beacon_payloads::resolve_invalid_payload</code>, which skips blocks that carry no
+payload, unlike the pre-gloas <code>resolve_invalid_block</code>). A <code>forkchoiceUpdated</code>
+<code>INVALID</code> for a payload already applied removes it again (its FULL node, its
+stored envelope, and every child built on it).</li>
+<li><strong>A hash mismatch (<code>INVALID_BLOCK_HASH</code>, or <code>INVALID</code> with a null
+<code>latestValidHash</code>):</strong> the envelope’s contents do not hash to the block hash it
+claims, so only that envelope (by its own root) is refused; the root’s
+payload is not condemned, since the builder’s real envelope may still arrive.
+ethrex has no <code>INVALID_BLOCK_HASH</code> status: it answers a block hash mismatch
+with <code>INVALID</code> and a null <code>latestValidHash</code>, and an executed-and-failed
+payload with <code>INVALID</code> and its last valid ancestor. So a null one is read as
+a mismatch and a non-null one as the payload being invalid. A payload that
+failed with no valid ancestor to name is read as a mismatch too, which only
+costs a refused envelope.</li>
+<li><strong>No answer after the retry ladder:</strong> the payload is not applied, as for a
+block, but unlike a block the envelope is consensus-valid and already held,
+so it is kept and the per-slot redrive asks again, about the oldest held
+envelope only and the rest once that ask is answered, so a down client costs
+one retry ladder per slot however many wait. It is not fetched again:
+that would repeat the ladder for every copy that arrives.</li>
+</ul>
+<p><code>latestValidHash</code> and <code>VALID</code> follow the execution-layer chain, not every
+verified ancestor: a gloas block’s EL parent is the ancestor whose payload hash
+is its <code>bid.parent_block_hash</code>, skipping blocks it built past on their EMPTY
+node, and a pre-gloas block’s is its parent. Both walks stop at finality.</p>
+<h2 id="forkchoiceupdated-for-a-gloas-head"><a class="header" href="#forkchoiceupdated-for-a-gloas-head"><code>forkchoiceUpdated</code> for a gloas head</a></h2>
+<ul>
+<li>The head hash follows the head node: <code>bid.block_hash</code> for a FULL head,
+<code>bid.parent_block_hash</code> for an EMPTY one. A head whose payload status has not
+been computed yet is skipped.</li>
+<li><code>finalized_block_hash</code> is the finalized block’s <code>bid.parent_block_hash</code>, as
+the specification has it.</li>
+<li><code>safe_block_hash</code> is the justified block’s <code>bid.parent_block_hash</code>. The
+specification’s <code>get_safe_execution_block_hash</code> is built on fast
+confirmation, which the follower does not run, so this is the fallback. It
+can only be older than the confirmed block, which keeps it safe.</li>
+<li>A pre-gloas checkpoint block, including one beneath a gloas head, keeps its
+own payload hash.</li>
+<li>The call is V4 with the node’s custody columns when the head block is gloas,
+and V3 before; <code>engine_newPayloadV5</code> is for envelopes and V4 for pre-gloas
+blocks.</li>
+<li>A hash of zero is “nothing to say” on either fork, so a payload whose hash is
+zero (the fixtures’ placeholder) sends no <code>forkchoiceUpdated</code>.</li>
+</ul>
+<h2 id="sync-committee-gossip-resolves-the-committee-by-the-messages-slot-and-the-domain-by-the-fork-schedule"><a class="header" href="#sync-committee-gossip-resolves-the-committee-by-the-messages-slot-and-the-domain-by-the-fork-schedule">Sync committee gossip resolves the committee by the message’s slot and the domain by the fork schedule</a></h2>
+<p><code>sync_committee_{subnet_id}</code> and <code>sync_committee_contribution_and_proof</code>
+validate against the cached head state, choosing the committee from the
+message’s slot and the signing domain from the config’s fork schedule.</p>
+<ul>
+<li><strong>Specification:</strong> <code>p2p-interface.md</code>’s <code>get_sync_subcommittee_pubkeys</code> and
+<code>validator.md</code>’s <code>compute_subnets_for_sync_committee</code> pick the committee by
+<code>state.slot + 1</code>, and <code>get_domain(state, ..)</code> takes the fork version from
+<code>state.fork</code>.</li>
+<li><strong>ethlambda:</strong> the committee is chosen by <code>message.slot + 1</code>
+(<code>current_sync_committee</code> in the head’s own period, <code>next_sync_committee</code> in
+the one after), and the domain comes from <code>Config</code>’s schedule
+(<code>helpers::sync_committee</code>). The validator client signs with the same
+domain. When the head is in the message’s period and fork the answer is the
+specification’s. When it lags across a period or fork boundary, the
+specification would reject honest messages and this does not.</li>
+<li><strong>Unanswerable cases are IGNORE:</strong> a head state that is not cached is
+<code>IGNORE</code> (<code>state_unavailable</code>), like every other topic, and a period the head
+state’s two committees cannot cover is <code>IGNORE sync_committee_unavailable</code>,
+since neither is the sender’s fault.</li>
+</ul>
+<h2 id="sync-committee-subnets-are-joined-on-request-immediately-and-advertised-in-metadata-only"><a class="header" href="#sync-committee-subnets-are-joined-on-request-immediately-and-advertised-in-metadata-only">Sync committee subnets are joined on request, immediately, and advertised in MetaData only</a></h2>
+<ul>
+<li><strong>Specification:</strong> <code>validator.md</code> (“Sync committee subnet stability”) has a
+validator join its subnets a random 1 to <code>SYNC_COMMITTEE_SUBNET_COUNT</code> epochs
+before its period starts, and has the node advertise them in the ENR’s
+<code>syncnets</code>.</li>
+<li><strong>ethlambda:</strong> a subnet is joined only when a validator client posts
+<code>POST /eth/v1/validator/sync_committee_subscriptions</code>, at once, until
+<code>until_epoch</code> (exclusive) clamped to the end of the next period. The node
+never subscribes without a request, because validating every subnet would
+cost each follower up to <code>SYNC_COMMITTEE_SIZE</code> BLS verifications a slot.
+<code>syncnets</code> appears in MetaData, never in the ENR: ethrex’s <code>DiscoveryServer</code>
+cannot replace the served record at runtime, the same known gap as the
+<code>eth2</code> entry. Peers therefore find this node’s sync subnets by chance, while
+publishing still reaches the mesh, because a joined subnet is subscribed.</li>
+<li>The <code>sync_committee_contribution_and_proof</code> topic is the exception: it is
+subscribed under every digest and always validated, and accepted
+contributions are relayed and pooled for block production.</li>
+</ul>
+<h2 id="block-production-packs-only-the-parents-sync-committee-votes"><a class="header" href="#block-production-packs-only-the-parents-sync-committee-votes">Block production packs only the parent’s sync committee votes</a></h2>
+<p><code>validator.md</code> (“Sync committee”) describes block packing in terms of
+contributions only.</p>
+<ul>
+<li><strong>ethlambda:</strong> a block at slot <code>N</code> packs only what is pooled for
+<code>(N - 1, parent_root)</code>. For each subcommittee it takes the best pooled
+contribution and adds every pooled direct message at a position that
+contribution does not cover. The result is verified exactly as
+<code>process_sync_aggregate</code> will check it
+(<code>block_production::verified_sync_aggregate</code>); a failure, or a proposer
+whose parent is not the root the committee signed, gets the empty aggregate.
+Every “retry without operations” fallback also drops it. That costs rewards,
+never the block.</li>
+<li>Messages from earlier slots over the same root are not packed.</li>
+</ul>
+<h2 id="the-validator-client-signs-a-sync-committee-message-at-the-deadline-only"><a class="header" href="#the-validator-client-signs-a-sync-committee-message-at-the-deadline-only">The validator client signs a sync committee message at the deadline only</a></h2>
+<p><code>validator.md</code> (“Prepare sync committee message”) has a member sign as soon as
+it sees the block for the slot, or at the sync-message deadline, whichever
+comes first. The validator client signs once, at the deadline
+(<code>SYNC_MESSAGE_DUE_BPS</code>, or its gloas variant), over the head root it then
+reads, and refuses to when that root is optimistic
+(<code>specs/bellatrix/optimistic-sync.md</code>).</p>
 
                     </main>
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="benchmarking.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="era_replay.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -221,7 +847,7 @@ target-slot order as they are scanned.</p>
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="benchmarking.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="era_replay.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 

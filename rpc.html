@@ -8,7 +8,7 @@
 
         <!-- Custom HTML head -->
 
-        <meta name="description" content="Minimalist, fast and modular implementation of the Lean Ethereum client written in Rust">
+        <meta name="description" content="Minimalist, fast and modular implementation of a Beacon Chain and Lean Chain client written in Rust">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fa33901c.js";
+            window.path_to_searchindex_js = "searchindex-5c34d081.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-7b7e66e6.js"></script>
+        <script src="toc-dd44a827.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -185,7 +185,12 @@
 <li><strong>API server</strong> — consensus data (blocks, states, checkpoints, fork choice) and admin controls.</li>
 <li><strong>Metrics &amp; debug server</strong> — Prometheus metrics and heap-profiling endpoints. No store access.</li>
 </ul>
-<p>All consensus API paths are versioned under the <code>/lean/v0</code> prefix. Roots are serialized as <code>0x</code>-prefixed hex strings.</p>
+<p>Which API server a node serves follows from its store’s chain tag, not from the
+sub-command: <code>ethlambda node</code> serves the lean surface under <code>/lean/v0</code>,
+<code>ethlambda beacon</code> serves the <a href="#beacon-api-server-5052-on-ethlambda-beacon">Beacon API</a>
+under <code>/eth/v1</code> and <code>/eth/v2</code>. The two are alternatives, never merged, because the
+lean handlers read state variants and metadata keys a beacon directory does not
+carry. Roots are serialized as <code>0x</code>-prefixed hex strings on both.</p>
 <h2 id="servers--ports"><a class="header" href="#servers--ports">Servers &amp; Ports</a></h2>
 <div class="table-wrapper">
 <table>
@@ -211,7 +216,7 @@
 <tr><td><code>GET</code></td><td><code>/lean/v0/config/spec</code></td><td>JSON</td><td>Protocol constants the node runs with</td></tr>
 <tr><td><code>GET</code></td><td><code>/lean/v0/genesis</code></td><td>JSON</td><td>Genesis time and validator count</td></tr>
 <tr><td><code>GET</code></td><td><code>/lean/v0/states/finalized</code></td><td>SSZ</td><td>Latest finalized <code>State</code></td></tr>
-<tr><td><code>GET</code></td><td><code>/lean/v0/blocks/finalized</code></td><td>SSZ</td><td>Latest finalized <code>SignedBlock</code></td></tr>
+<tr><td><code>GET</code></td><td><code>/lean/v0/blocks/finalized</code></td><td>SSZ, or JSON on request</td><td>Latest finalized <code>SignedBlock</code></td></tr>
 <tr><td><code>GET</code></td><td><code>/lean/v0/checkpoints/justified</code></td><td>JSON</td><td>Latest justified <code>Checkpoint</code></td></tr>
 <tr><td><code>GET</code></td><td><code>/lean/v0/events</code></td><td>SSE</td><td>Live stream of chain events</td></tr>
 <tr><td><code>GET</code></td><td><code>/lean/v0/blocks/{block_id}</code></td><td>JSON</td><td>Block by root or slot</td></tr>
@@ -255,7 +260,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 <pre><code class="language-json">{ "slot": 128, "root": "0x1a2b…" }
 </code></pre>
 <h3 id="get-leanv0events"><a class="header" href="#get-leanv0events"><code>GET /lean/v0/events</code></a></h3>
-<p>Server-Sent Events stream (<code>Content-Type: text/event-stream</code>) of live chain events published by the blockchain actor. Seven event types:</p>
+<p>Server-Sent Events stream (<code>Content-Type: text/event-stream</code>) of live chain events published by the blockchain actor. Eight event types:</p>
 <p>Payload fields mirror the Ethereum beacon-API eventstream where an analog exists: <code>block</code> is the block root, <code>state</code> the state root, and <code>slot</code> stands in for the beacon <code>epoch</code>. <code>justified_checkpoint</code> and <code>aggregate</code> are ethlambda extensions with no beacon topic.</p>
 <div class="table-wrapper">
 <table>
@@ -270,6 +275,7 @@ file rather than a compile-time constant, so a node on an 8-second network repor
 <tr><td><code>block_gossip</code></td><td><code>{ "slot": 128, "block": "0x…" }</code></td><td>A block is seen on the network, before import</td></tr>
 <tr><td><code>attestation</code></td><td><code>{ "validator_id": 4, "data": { "slot": 128, "head": {…}, "target": {…}, "source": {…} } }</code></td><td>A single validator vote passes gossip validation (signature omitted)</td></tr>
 <tr><td><code>aggregate</code></td><td><code>{ "participants": [0, 3, 4], "data": { "slot": 128, "head": {…}, "target": {…}, "source": {…} } }</code></td><td>A committee-signature aggregate is produced locally or accepted from gossip (proof omitted)</td></tr>
+<tr><td><code>chain_reorg</code></td><td><code>{ "slot": 130, "depth": 1, "old_head_block": "0x…", "new_head_block": "0x…", "old_head_state": "0x…", "new_head_state": "0x…" }</code></td><td>The new head does not descend from the previous one; sent ahead of that <code>head</code>, and never gated on recency. <code>slot</code> is the new head’s; <code>depth</code> is how many slots the old head sat above the two heads’ common ancestor (the Beacon API’s definition, in slots; the <code>lean_fork_choice_reorg_depth</code> metric counts blocks walked instead)</td></tr>
 </tbody>
 </table>
 </div>
@@ -281,7 +287,7 @@ data: {"slot":128,"block":"0x1a2b…","state":"0x3c4d…"}
 <p>A <strong>required</strong> comma-separated list of event names selects which events to stream:</p>
 <pre><code class="language-bash">curl -N 'http://127.0.0.1:5052/lean/v0/events?topics=head,finalized_checkpoint'
 </code></pre>
-<p>Valid values are exactly the event names above: <code>head</code>, <code>block</code>, <code>justified_checkpoint</code>, <code>finalized_checkpoint</code>, <code>block_gossip</code>, <code>attestation</code>, <code>aggregate</code>. As in the Beacon API <code>eventstream</code> endpoint, <code>topics</code> is mandatory: there is no “subscribe to everything” default; list the topics you want.</p>
+<p>Valid values are exactly the event names above: <code>head</code>, <code>block</code>, <code>justified_checkpoint</code>, <code>finalized_checkpoint</code>, <code>block_gossip</code>, <code>attestation</code>, <code>aggregate</code>, <code>chain_reorg</code>. A Beacon API topic this surface does not serve (<code>data_column_sidecar</code>, say) is refused as unknown. As in the Beacon API <code>eventstream</code> endpoint, <code>topics</code> is mandatory: there is no “subscribe to everything” default; list the topics you want.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -368,6 +374,680 @@ curl -X POST http://127.0.0.1:5052/lean/v0/admin/aggregator \
 <blockquote>
 <p><strong>Note:</strong> Runtime toggles do <strong>not</strong> resubscribe gossip subnets, which are frozen at startup. A standby aggregator should boot with <code>--is-aggregator=true</code> (so subscriptions are in place), then use this endpoint to rotate duties. See the CLAUDE.md “Runtime Aggregator Toggle” notes for the operational model.</p>
 </blockquote>
+<h2 id="beacon-api-server-5052-on-ethlambda-beacon"><a class="header" href="#beacon-api-server-5052-on-ethlambda-beacon">Beacon API Server (<code>:5052</code>, on <code>ethlambda beacon</code>)</a></h2>
+<p>The subset of the <a href="https://ethereum.github.io/beacon-APIs/">Ethereum Beacon API</a>
+that this node can answer from its own store. It <strong>replaces</strong> the <code>/lean/v0</code>
+surface rather than sitting beside it; a <code>/lean/v0</code> path on a beacon node is a
+<code>404</code>.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Path</th><th>Response</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>GET</code></td><td><code>/eth/v2/beacon/blocks/{block_id}</code></td><td>JSON or SSZ</td><td><code>SignedBeaconBlock</code> at <code>block_id</code></td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/blocks/{block_id}/root</code></td><td>JSON</td><td>That block’s root</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/execution_payload_envelopes/{block_id}</code></td><td>JSON or SSZ</td><td>Gloas <code>SignedExecutionPayloadEnvelope</code> of that block (see below)</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/headers/{block_id}</code></td><td>JSON</td><td><code>SignedBeaconBlockHeader</code>, plus <code>canonical</code></td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v2/debug/beacon/states/{state_id}</code></td><td>JSON or SSZ</td><td><code>BeaconState</code> at <code>state_id</code></td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/states/{state_id}/finality_checkpoints</code></td><td>JSON</td><td>That state’s three checkpoints</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/states/{state_id}/fork</code></td><td>JSON</td><td>That state’s <code>Fork</code>: previous and current version, and the epoch it changed</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/genesis</code></td><td>JSON</td><td>Genesis time, validators root, fork version</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/config/spec</code></td><td>JSON</td><td>The store’s <code>Config</code>, plus <code>PRESET_BASE</code>, <code>CONFIG_NAME</code>, the preset and the constants (see below)</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/config/deposit_contract</code></td><td>JSON</td><td>The <code>Config</code>’s deposit chain id and contract address</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/config/fork_schedule</code></td><td>JSON</td><td>Every scheduled fork as <code>{previous_version, current_version, epoch}</code></td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/node/syncing</code></td><td>JSON</td><td>Head slot, sync distance, whether the head is optimistic</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/node/health</code></td><td><em>(status only)</em></td><td><code>200</code> caught up, <code>206</code> syncing or on an optimistic head</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/node/version</code></td><td>JSON</td><td>Client version string</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/node/identity</code></td><td>JSON</td><td>Peer ID, ENR and listen multiaddrs (see below)</td></tr>
+<tr><td><code>GET</code>, <code>POST</code></td><td><code>/eth/v1/beacon/states/{state_id}/validators</code></td><td>JSON</td><td>Registry entries by index or pubkey, with status</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/states/{state_id}/validators/{validator_id}</code></td><td>JSON</td><td>One registry entry, by index or pubkey; <code>404</code> if there is none</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/validator/duties/proposer/{epoch}</code></td><td>JSON</td><td>Proposers for any epoch from the head’s up to one past the wall clock’s</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v2/validator/duties/proposer/{epoch}</code></td><td>JSON</td><td>The same, with v2’s <code>dependent_root</code> (what Lighthouse asks for)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/duties/attester/{epoch}</code></td><td>JSON</td><td>Committee assignments for the given indices</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/duties/sync/{epoch}</code></td><td>JSON</td><td>Sync committee seats for the given indices, up to the wall clock’s current period plus one</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/liveness/{epoch}</code></td><td>JSON</td><td>Whether this node saw each validator act in the epoch (doppelganger protection)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/duties/ptc/{epoch}</code></td><td>JSON</td><td>Payload timeliness committee seats for the given indices (gloas)</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/validator/attestation_data</code></td><td>JSON</td><td>What to attest to at <code>slot</code></td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/validator/payload_attestation_data</code></td><td>JSON or SSZ</td><td>What a committee member signs for <code>slot</code> (gloas)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v2/beacon/pool/attestations</code></td><td><em>(status only)</em></td><td>Validate and gossip <code>SingleAttestation</code>s (JSON or SSZ body)</td></tr>
+<tr><td><code>GET</code>, <code>POST</code></td><td><code>/eth/v1/beacon/pool/proposer_slashings</code></td><td>JSON</td><td>The operation pool’s <code>ProposerSlashing</code>s; validate, pool and gossip one</td></tr>
+<tr><td><code>GET</code>, <code>POST</code></td><td><code>/eth/v2/beacon/pool/attester_slashings</code></td><td>JSON</td><td>The pool’s <code>AttesterSlashing</code>s (GET carries <code>Eth-Consensus-Version</code>, the fork of the wall clock’s current epoch); validate, pool and gossip one</td></tr>
+<tr><td><code>GET</code>, <code>POST</code></td><td><code>/eth/v1/beacon/pool/voluntary_exits</code></td><td>JSON</td><td>The pool’s <code>SignedVoluntaryExit</code>s; validate, pool and gossip one</td></tr>
+<tr><td><code>GET</code>, <code>POST</code></td><td><code>/eth/v1/beacon/pool/bls_to_execution_changes</code></td><td>JSON</td><td>The pool’s <code>SignedBLSToExecutionChange</code>s; POST takes an array</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/beacon/pool/payload_attestations</code></td><td><em>(status only)</em></td><td>Validate, pool and gossip <code>PayloadAttestationMessage</code>s (gloas; JSON or SSZ body)</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/beacon/pool/payload_attestations</code></td><td>JSON</td><td>The pool’s votes as aggregated <code>PayloadAttestation</code>s (gloas)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/beacon_committee_subscriptions</code></td><td><em>(status only)</em></td><td>Aggregators’ entries join their committee’s subnet</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v2/validator/aggregate_attestation</code></td><td>JSON</td><td>The pooled votes for a data root and committee, aggregated</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v2/validator/aggregate_and_proofs</code></td><td><em>(status only)</em></td><td>Validate and gossip <code>SignedAggregateAndProof</code>s (JSON or SSZ body)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/beacon/pool/sync_committees</code></td><td><em>(status only)</em></td><td>Validate, pool and gossip <code>SyncCommitteeMessage</code>s</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/validator/sync_committee_contribution</code></td><td>JSON</td><td>The pooled messages for <code>(slot, subcommittee_index, beacon_block_root)</code>, aggregated</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/contribution_and_proofs</code></td><td><em>(status only)</em></td><td>Validate, pool and gossip <code>SignedContributionAndProof</code>s</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/sync_committee_subscriptions</code></td><td><em>(status only)</em></td><td>Join sync committee subnets until an epoch</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v3/validator/blocks/{slot}</code></td><td>SSZ or JSON</td><td>An unsigned fulu block built on the head (<code>produceBlockV3</code>)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v4/validator/blocks/{slot}</code></td><td>SSZ or JSON</td><td>An unsigned gloas block: self-built, with its envelope and blobs when asked, or on a pooled builder bid (<code>produceBlockV4</code>)</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}</code></td><td>SSZ or JSON</td><td>The unsigned envelope <code>produceBlockV4</code> built (gloas)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v2/beacon/blocks</code></td><td><em>(status only)</em></td><td>Gossip and import a signed fulu or gloas block (<code>publishBlockV2</code>; JSON or SSZ body)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/beacon/execution_payload_envelopes</code></td><td><em>(status only)</em></td><td>Gossip a signed envelope and its data columns (gloas; JSON or SSZ body)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/beacon/execution_payload_bids</code></td><td><em>(status only)</em></td><td>Validate, pool and gossip a builder’s <code>SignedExecutionPayloadBid</code> (gloas; JSON or SSZ body)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/proposer_preferences</code></td><td><em>(status only)</em></td><td>Validate, cache and gossip <code>SignedProposerPreferences</code> (gloas; JSON or SSZ body)</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/beacon/states/{state_id}/builders</code></td><td>JSON</td><td>The gloas builder registry, filtered by id and status</td></tr>
+<tr><td><code>POST</code></td><td><code>/eth/v1/validator/prepare_beacon_proposer</code></td><td><em>(status only)</em></td><td>Record each validator’s fee recipient for block production (see below)</td></tr>
+<tr><td><code>GET</code></td><td><code>/eth/v1/events</code></td><td>SSE</td><td>Live stream of chain events (see below)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="validator-endpoints"><a class="header" href="#validator-endpoints">Validator endpoints</a></h3>
+<p>These are what <code>ethlambda validator</code> needs to attest through this node. Every
+answer is computed from the fork-choice head’s post-state, read off the store
+the chain actor writes, so no request waits on the actor.</p>
+<ul>
+<li><strong>Duties</strong> are bounded by the wall clock, as the Beacon API defines it: any
+epoch up to one past the current one is served (or one past the head’s, if
+the head is ahead of a lagging clock), so a validator client’s next-epoch
+lookahead at an epoch boundary, while the head is still in the previous
+epoch, is answered. Proposer duties (v1 and v2) read fulu’s
+<code>proposer_lookahead</code>, which covers the head’s epoch and the next; attester
+duties read the head state as it is for its previous, current and next epoch.
+A later epoch is computed from a copy of the head advanced with
+<code>process_slots</code> to the first epoch that can derive it, taken from fork
+choice’s <code>checkpoint_state</code> cache and run on a blocking thread. An epoch
+before the head’s (attester: more than one before) or past the bound is a
+<code>400</code>.
+<code>dependent_root</code> follows each endpoint’s own definition: the last block
+before the epoch for v1 proposer duties, and the last block before the
+previous epoch for v2 proposer duties and attester duties. v2’s is the block
+fulu’s lookahead depends on, so it changes only on reorgs that can change the
+duties. Proposer duties v2 is a <code>503</code> while syncing. Attester duties walk
+every committee of the epoch, a full shuffle per request on mainnet. Gloas
+epochs are served like fulu ones: gloas keeps fulu’s <code>proposer_lookahead</code> and
+<code>upgrade_to_gloas</code> carries it over, so a fulu head already answers proposer
+duties (v1 and v2) for the first gloas epoch, and a gloas head answers from
+its own lookahead.</li>
+<li><strong>Sync duties</strong> read the head state’s <code>current_sync_committee</code> for an epoch in
+the head’s own sync committee period and <code>next_sync_committee</code> for the one
+after. The upper bound is the wall clock’s, as the Beacon API defines it: the
+period after the clock’s current one. When the head lags a period boundary
+(its block is late or missing), the later period is read from a copy of the
+head advanced to the first epoch of the period before it, through fork
+choice’s checkpoint-state cache on a blocking thread. A period past that
+bound or before the head’s is a <code>400</code> (an earlier one would need a
+historical state; see <code>docs/spec_deviations.md</code>). A validator is matched by pubkey and
+gets every seat it holds, since the committee is drawn with replacement; one
+with no seat is left out. An unknown index is a <code>400</code>, and the endpoint is a
+<code>503</code> while the node is syncing. What a duty asks for is served by the four
+sync committee endpoints in <a href="#sync-committee">Sync committee</a> below.</li>
+<li><strong>Liveness</strong> is this node’s own view, which the Beacon API allows. A
+validator is live in an epoch if the head state credits it for that epoch (a
+non-zero participation byte, so anything a block already included), <strong>or</strong>
+the node observed it act: an accepted gossip aggregate (its aggregator and
+every attester its signature verified) or subnet attestation, an imported
+block’s proposer, or a submission through <code>pool/attestations</code> or
+<code>aggregate_and_proofs</code>. The observed half covers what no block has included
+yet, most of the current epoch; it keeps the newest three epochs recorded,
+as one bitset each. The window is the store clock’s previous, current and
+next epoch (the next is always <code>false</code>); anything else, and an unknown
+index, is a <code>400</code>, and the endpoint is a <code>503</code> while the node is syncing.</li>
+<li><strong><code>attestation_data</code></strong> follows phase0’s <code>validator.md</code>: the head block, the
+epoch’s boundary block as target, and as source the current justified
+checkpoint of the head state advanced to the slot’s epoch (through fork
+choice’s cached <code>checkpoint_state</code>, and only when the head is in an earlier
+epoch). A slot before the head, or past the wall clock, is a <code>400</code>. An
+optimistic head is a <code>503</code>: the Beacon API requires one whenever the
+answer’s <code>beacon_block_root</code> has not been validated by the execution client,
+and the head is always that root here. So is every request on a node run
+without an execution client, whose blocks are never marked optimistic
+because nothing validates them.
+<code>committee_index</code> is optional and ignored: from electra on every committee of
+a slot attests to the same data. <code>data.index</code> is <code>0</code> before gloas. At a gloas
+slot it is the payload-present flag: <code>0</code> when the head block is from the
+requested slot itself (its payload cannot be revealed yet), otherwise <code>1</code>
+exactly when fork choice holds the head block’s payload as FULL
+(<code>Store::head_payload_status</code>, or one fresh <code>get_head_node</code> walk when none is
+recorded for this head). A pre-gloas head counts as FULL (see
+<a href="./spec_deviations.html#a-pre-gloas-head-counts-as-full-in-attestation_dataindex">Spec Deviations</a>).</li>
+<li><strong><code>states/{state_id}/validators/{validator_id}</code></strong> is one entry of the list
+endpoint, in the same shape and with the same <code>state_id</code> handling,
+<code>execution_optimistic</code> and <code>finalized</code>. The id is an index or a <code>0x</code> pubkey;
+one naming no validator is a <code>404</code> (the list form omits it), a malformed one
+a <code>400</code>. Lighthouse’s validator client resolves each key to its index this
+way, and stays inactive without it.</li>
+<li><strong><code>pool/attestations</code></strong> checks each attestation against the electra
+<code>beacon_attestation_{subnet_id}</code> gossip conditions it can evaluate (clock
+window, <code>data.index == 0</code>, target epoch, the voted block known and the target
+its checkpoint block, committee membership, BLS signature), then gossips it on
+its subnet through fanout, without subscribing. A rejected attestation comes
+back in an <code>IndexedErrorMessage</code> with its position; the valid ones in the
+same batch are still published. There is no seen-attestation cache. Each
+accepted attestation also goes into the node’s <strong>attestation pool</strong>, since
+gossip never delivers a node its own messages. <code>Eth-Consensus-Version</code> must
+name electra, fulu or gloas here and on <code>aggregate_and_proofs</code>, and must match
+the fork of each item’s slot: a <code>gloas</code> header on a pre-gloas slot, or an older
+one on a gloas slot, fails that item (not the batch) with
+<code>Eth-Consensus-Version does not match the attestation slot's fork</code>. At a
+gloas slot <code>data.index</code> may be <code>0</code> or <code>1</code>, checked with gloas’s payload-status
+gossip rule (a vote in the voted block’s own slot must be <code>0</code>; <code>1</code> needs the
+node to have verified the payload, otherwise the item fails). A gloas
+<code>SingleAttestation</code> is electra’s own container.</li>
+<li><strong><code>beacon_committee_subscriptions</code></strong>: each aggregator’s entry makes the node
+join its committee’s attestation subnet until the end of that slot, so the
+committee’s votes from other validators reach the pool too: every
+attestation this node relays has passed the <code>beacon_attestation_{subnet_id}</code>
+checks first, and the ones accepted on a joined subnet are pooled. Joined
+subnets are left once their slot has passed, and never appear in <code>attnets</code>.</li>
+<li><strong><code>aggregate_attestation</code></strong> answers from the pool: every vote held for the
+data root and committee, as electra’s <code>Attestation</code> with the BLS aggregate of
+their signatures; at a gloas slot the answer is <code>{version: "gloas", data}</code>
+with gloas’s <code>Attestation</code> (the same JSON shape). JSON only. <code>404</code> when
+nothing is held, and <code>503</code> when the block the votes name is optimistic,
+whether or not it is the head, or when no execution client is configured.</li>
+<li><strong><code>aggregate_and_proofs</code></strong> checks each aggregate with the same
+<code>beacon_aggregate_and_proof</code> gossip conditions this node applies to its
+peers’ aggregates (<code>gossip::aggregate</code>), signatures included, against a
+fresh seen-cache (a node never receives its own messages, so P2P’s says
+nothing about them). What passes is gossiped on the topic, goes into the
+pool, and is handed to the chain actor, which applies it to fork choice and
+announces it on <code>/eth/v1/events</code>’s <code>attestation</code>. The <code>Eth-Consensus-Version</code>
+header picks the decoder: <code>gloas</code> takes gloas’s <code>SignedAggregateAndProof</code>,
+the others electra’s.</li>
+<li><strong>Request body encodings.</strong> <code>pool/attestations</code>, <code>pool/payload_attestations</code>
+and <code>aggregate_and_proofs</code> take either JSON (<code>application/json</code>, also the
+reading of a request with no <code>Content-Type</code>) or the SSZ <code>List[...]</code> of the
+same items (<code>application/octet-stream</code>): the offset-table encoding every
+variable-size list uses, which is what prysm sends for aggregates and payload
+votes, with a JSON retry only on a <code>415</code>, and what nimbus can send for
+attestations. Any other content type is a <code>415</code>, and a body that does not
+decode in the type’s encoding a <code>400</code>. <code>POST beacon/blocks</code> and
+<code>POST beacon/execution_payload_envelopes</code> choose the same way (below); the
+other validator-client submissions are JSON.</li>
+<li><strong>The attestation pool</strong> holds, the best-covered per data root and
+committee: votes from <code>pool/attestations</code> and the aggregator subnets,
+aggregates from <code>aggregate_and_proofs</code>, and every electra gossip aggregate
+P2P accepts (gloas aggregates included, in gloas’s container), once all three
+of its signatures have verified. Gossip aggregates are pooled on arrival, so a slot’s aggregates are there when the
+next slot’s block is asked for. Entries more than an epoch old are dropped
+once a slot.</li>
+<li><strong><code>prepare_beacon_proposer</code></strong> records each validator’s fee recipient, in
+memory (a validator client repeats the call every epoch).</li>
+<li><strong><code>blocks/{slot}</code></strong> advances the head state to the slot and asks the node’s
+own execution client to build on the head (<code>forkchoiceUpdatedV3</code> with
+payload attributes, then <code>getPayloadV5</code>), with the proposer’s fee recipient.
+The body packs the pool’s best aggregates (committees voting alike merged
+into one EIP-7549 attestation, up to <code>MAX_ATTESTATIONS_ELECTRA</code>). A candidate
+is packed only if its target root is the advanced state’s own block root for
+that epoch and its aggregate signature verifies against that state, so an
+aggregate made on another branch cannot fail the whole block. The body also
+votes the state’s own <code>eth1_data</code>, and carries the operation pool’s
+slashings, exits and BLS changes, packed by <code>pack_operations</code> (each kept only
+if its <code>process_*</code> succeeds on a scratch copy of the state with everything
+packed before it applied, up to the preset’s maximums), and the sync
+aggregate described under <a href="#sync-committee">Sync committee</a> (empty when
+nothing verifiable is pooled). The payload bundle’s KZG commitments go in the body. The state
+root comes from running the block through <code>process_block</code>. The answer is
+fulu <code>BlockContents</code>: the block, the bundle’s cell proofs and its blobs, with
+<code>Eth-Execution-Payload-Blinded: false</code>; there is no builder flow. It is a
+<strong><code>503</code></strong> without a configured execution client, or when the bundle is
+malformed (its commitments, proofs and blobs disagree in count). A slot the
+schedule does not place at fulu (gloas included) is a <code>400</code>, checked before
+the execution client; <code>produceBlockV3</code> is the fulu endpoint, and a gloas slot
+goes to <code>produceBlockV4</code>.</li>
+<li><strong>Graffiti</strong> is the validator client’s, with both clients’ codes and
+commits appended as far as they fit: <code>hello RH1a2bLA3c4d</code> for reth at
+<code>1a2b…</code> under ethlambda at <code>3c4d…</code>. The execution client’s half comes from
+<code>engine_getClientVersionV1</code>, asked alongside the payload build and given up
+on after <code>EL_VERSION_TIMEOUT</code>, and is left out when it cannot be had
+(<code>hello LA3c4d</code>). The
+suffix shrinks rather than cutting the validator’s text short, in
+Lighthouse’s tiers, and is appended to every block with no opt-out; the
+<code>graffiti_policy</code> parameter Lighthouse’s validator client sends is not read.
+<code>LA</code> is ethlambda’s own code: <code>identification.md</code> reserves none for it and
+lets an unlisted client pick any two letters no listed client uses.</li>
+<li><strong><code>POST beacon/blocks</code></strong> takes JSON or SSZ, by <code>Content-Type</code> as above, and
+the <code>Eth-Consensus-Version</code> header (<code>fulu</code> or <code>gloas</code>, else <code>400</code>; any other
+content type is a <code>415</code>). The JSON is the specification’s: lodestar’s and
+nimbus’s validator clients post it, teku’s falls back to it, and lighthouse
+and prysm post SSZ. Both reach the same checks after decoding. Fulu: a
+<code>SignedBlockContents</code>. A slot the schedule does not place at fulu is a <code>400</code>,
+checked before any state is advanced. The block is then checked against its
+<strong>parent’s</strong> state advanced to its slot: an unknown parent, a slot not after
+the parent’s, the wrong proposer or a bad proposer signature is a <code>400</code>. Then
+every blob’s cells are computed and all cell proofs batch-verified on a
+blocking thread (<code>400</code> on any failure, nothing gossiped); the time that takes
+is <code>lean_beacon_publish_data_columns_seconds</code>. Then the block is gossiped on
+<code>beacon_block</code>, then, if it carries blobs, all 128 data column sidecars, each
+on <code>data_column_sidecar_{compute_subnet_for_data_column_sidecar(index)}</code>, and
+last the chain actor gets this node’s custody columns, then the block, to
+import. Gloas: a bare <code>gloas::SignedBeaconBlock</code> (a gloas block carries no
+payload or blobs, so no sidecars go with it; they follow in the envelope). The
+slot must be scheduled at gloas, the parent must be held, the slot must be
+after the parent’s, and the proposer and signature are checked against the
+parent’s state advanced to the slot (all <code>400</code> otherwise), before the block is
+gossiped and handed to the chain actor.</li>
+<li><strong>The operation pool</strong> holds, beside the attestation pool and in memory in
+the same <code>Store</code> (<code>Store::operation_pool</code>): proposer slashings (one per
+proposer), attester slashings (one per <code>hash_tree_root</code>), voluntary exits and
+BLS changes (one per validator), first one wins. Entries come from the four
+<code>pool/*</code> POST routes and from gossip P2P accepts, so each has passed the
+topic’s gossip rules; the pool never checks a signature. Entries the head
+state has made pointless are pruned.</li>
+<li><strong><code>pool/proposer_slashings</code>, <code>pool/attester_slashings</code>, <code>pool/voluntary_exits</code>
+and <code>pool/bls_to_execution_changes</code></strong>: <code>GET</code> lists the pool. <code>POST</code> runs the
+specification’s <code>validate_*_gossip</code> rule for the topic against the head’s
+post-state as it is (consensus-specs v1.7.0-beta.1; no <code>process_*</code> and no
+state advance, and an attester slashing’s range and slashability checks run
+before its BLS checks), pools the operation and gossips it on the topic. A
+rejected operation is a <code>400</code>. <code>bls_to_execution_changes</code> takes an array: on
+partial failure the response is a <code>400</code> listing the failures by index, and
+the valid entries are still pooled and published.</li>
+</ul>
+<h3 id="gloas-block-production"><a class="header" href="#gloas-block-production">Gloas block production</a></h3>
+<p>A gloas proposer signs two things on their own, the block and the envelope that
+reveals its payload, and this node serves both halves for a block it builds
+itself. It may instead build on a builder’s bid it holds in the shared builder
+market (see <a href="#builder-market">Builder market</a>); then the builder, not this node,
+reveals the payload. The builder-API path (a bid requested from a builder’s URL
+through the <code>BuilderConfig</code>’s <code>builders</code> entries) is not implemented: those
+entries are decoded and not consulted.</p>
+<p><strong><code>POST /eth/v4/validator/blocks/{slot}</code></strong> (<code>produceBlockV4</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th></th><th></th></tr>
+</thead>
+<tbody>
+<tr><td>Query</td><td><code>randao_reveal</code> (required), <code>include_payload</code> (required, <code>true</code> or <code>false</code>), <code>graffiti</code> (optional, 32-byte hex), <code>skip_randao_verification</code> (accepted, ignored)</td></tr>
+<tr><td>Request headers</td><td><code>Eth-Consensus-Version</code> is optional but must be <code>gloas</code> when present. <code>Accept: application/octet-stream</code> for SSZ, JSON otherwise</td></tr>
+<tr><td>Body</td><td>A <code>BuilderConfig</code>, JSON or SSZ with <code>Content-Type: application/octet-stream</code>: <code>min_bid</code> and <code>builder_boost_factor</code> (govern the bids seen over p2p) and <code>builders</code> (up to 64 entries, decoded and ignored). Integers are quoted strings, as everywhere in the Beacon API. A missing or undecodable one is a <code>400</code></td></tr>
+<tr><td><code>200</code> SSZ</td><td>Self-built with <code>include_payload=true</code>: <code>BlockContents</code> (<code>block</code>, <code>execution_payload_envelope</code>, <code>kzg_proofs</code>, <code>blobs</code>). Otherwise, and for every bid-won block, the bare <code>gloas::BeaconBlock</code></td></tr>
+<tr><td><code>200</code> JSON</td><td><code>{version: "gloas", consensus_block_value, execution_payload_value, execution_payload_included, data}</code>, where <code>data</code> is the same container as the SSZ body</td></tr>
+<tr><td>Response headers</td><td><code>Eth-Consensus-Version: gloas</code>, <code>Eth-Execution-Payload-Included</code> (<code>true</code> or <code>false</code>; always <code>false</code> for a bid-won block), <code>Eth-Execution-Payload-Value</code> (wei, decimal; a bid’s value times <code>10^9</code> when it won), <code>Eth-Consensus-Block-Value</code> (always <code>0</code>: the comparison is of execution payload values only). No <code>Eth-Builder-Url</code>: that is for builder-API bids</td></tr>
+<tr><td><code>400</code></td><td>A slot the schedule does not place at gloas, a missing or malformed query, a wrong <code>Eth-Consensus-Version</code>, a bad body, a slot not after the head block, or a <code>randao_reveal</code> that does not verify against the slot’s proposer. The slot check precedes the execution-client check, so it is a <code>400</code> on any node</td></tr>
+<tr><td><code>503</code></td><td>No execution client and no viable pooled bid for the slot, the execution client did not start or return a build (and no bid took its place), the node is building on a FULL parent whose envelope it does not hold, or the winning bid failed to build and there is no local payload to fall back on</td></tr>
+</tbody>
+</table>
+</div>
+<p>The node advances the head state to the slot, and decides which parent payload
+to build on with <code>should_build_on_full</code> over the payload status fork choice
+recorded for the head. It then asks its execution client to build
+(<code>forkchoiceUpdatedV4</code> with <code>PayloadAttributesV4</code>, then <code>getPayloadV6</code>). The
+fee recipient and gas target of that build come from the proposer’s signed
+<code>ProposerPreferences</code> for the slot when the market holds them under the slot’s
+dependent root, else from <code>prepare_beacon_proposer</code> (fee recipient, or the zero
+address with a warning) and the parent bid’s gas limit. The body packs the
+attestation pool’s best aggregates and the payload attestation pool’s votes for
+the parent block (an aggregate that does not verify against the advanced state
+is dropped, since one bad operation fails the block), and the state root comes
+from running the block through <code>process_block</code>. The bid is a zero-value
+self-build bid read off the built payload. What was built is cached by <code>(slot, block root)</code>, for the current and previous slot only.</p>
+<p><strong>Choosing between the local payload and a bid.</strong> The bids considered are the
+market’s for <code>(slot, head root, parent payload hash)</code> with this build’s
+<code>prev_randao</code>, packable into a block on the advanced state, and paying the
+preferences’ fee recipient when those are held. The best bid is the highest
+whose <code>value + execution_payment</code> is at least the config’s <code>min_bid</code>. It wins iff
+<code>builder_boost_factor * bid_gwei &gt; floor(local_value_wei / 10^7)</code> (the
+specification’s weighting of the local value by 100, in integers), and the local
+payload wins a tie, so a factor of <code>0</code> prefers it and <code>2^64 - 1</code> prefers the bid.
+An engine that sets <code>shouldOverrideBuilder</code> keeps the local payload. Without a
+local payload (no engine, or the build failed) the best bid is taken whatever its
+weight. A bid-won block caches nothing, so the envelope <code>GET</code> below answers
+<code>404</code> for it, and <code>POST /eth/v1/beacon/execution_payload_envelopes</code> refuses a
+proposer-signed (self-build) envelope for it because the builder index differs
+from the bid’s. The builder’s own envelope goes through that endpoint as for any
+block.</p>
+<p><strong><code>GET /eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}</code></strong>
+serves the cached unsigned envelope, for a client that asked for the block with
+<code>include_payload=false</code>: <code>{version: "gloas", data}</code> as JSON, or the SSZ
+<code>ExecutionPayloadEnvelope</code> on <code>Accept: application/octet-stream</code>, with
+<code>Eth-Consensus-Version: gloas</code>. <code>404</code> when nothing is cached for the pair
+(unknown, or older than the previous slot); <code>400</code> for an unparseable slot or
+root.</p>
+<p><strong><code>POST /eth/v1/beacon/execution_payload_envelopes</code></strong> takes the signed envelope,
+as JSON or SSZ by <code>Content-Type</code> (any other is a <code>415</code>; teku’s validator client
+posts JSON, nimbus posts the bare envelope as JSON and the contents as SSZ,
+lighthouse posts SSZ, prysm posts SSZ and retries as JSON on a <code>415</code>), with
+<code>Eth-Consensus-Version: gloas</code> and <code>Eth-Blob-Data-Included</code> (both required, else
+<code>400</code>):</p>
+<ul>
+<li><code>true</code>: the body is <code>SignedExecutionPayloadEnvelopeContents</code> (the signed
+envelope, <code>kzg_proofs</code>, <code>blobs</code>).</li>
+<li><code>false</code>: the body is the bare signed envelope, and the blobs and proofs come
+from the production cache. <code>400</code> when none is cached and the block’s bid
+commits to blobs.</li>
+</ul>
+<p>The envelope’s block is waited for, polling every 50 ms for up to 4 seconds,
+since a validator client publishes the envelope right after the block returns,
+which is before the chain actor has imported it; a block still unknown after
+that is a <code>400</code> (<code>unknown block</code>). The envelope must fulfill the block’s bid
+(builder index and block hash), the blobs must match the bid’s commitments, the
+signature must verify under <code>DOMAIN_BEACON_BUILDER</code> against the block’s
+post-state, and every data column built from the blobs must verify against the
+commitments and cell proofs; any failure is a <code>400</code>. A success is <code>200</code> once the
+envelope and all <code>NUMBER_OF_COLUMNS</code> gloas data column sidecars are handed to
+P2P, which gossips them together. A node that does not subscribe to a column’s
+subnet publishes through gossipsub fanout.</p>
+<h3 id="builder-market"><a class="header" href="#builder-market">Builder market</a></h3>
+<p>Three endpoints serve the gloas builder market. Bids and preferences go through
+the same rules as the <code>execution_payload_bid</code> and <code>proposer_preferences</code> gossip
+topics and are held in one shared builder market that p2p also fills, so a
+message accepted from either side is seen by both.</p>
+<ul>
+<li><strong><code>POST /eth/v1/beacon/execution_payload_bids</code></strong> takes one
+<code>SignedExecutionPayloadBid</code>, as JSON (or no <code>Content-Type</code>) or SSZ
+(<code>application/octet-stream</code>, at most 196,932 bytes; any other type is <code>415</code>).
+<code>Eth-Consensus-Version</code> is optional and must be <code>gloas</code> when present. An
+identical bid already pooled is <code>200</code> and is not republished. Otherwise the
+gossip rules run (a known parent, the preferences for the slot and their fee
+recipient and gas limit, a known parent payload, an active funded builder, the
+signature), and a bid that is anything but accepted is a <code>400</code> whose message is
+<code>"{outcome}: {reason}"</code> (for instance <code>reject: bad_signature</code> or <code>ignore: preferences_unseen</code>), because there is no status for a valid bid this node
+would not relay. An accepted bid is pooled for block production and gossiped.
+<code>500</code> when the network actor is down.</li>
+<li><strong><code>POST /eth/v1/validator/proposer_preferences</code></strong> takes a list of
+<code>SignedProposerPreferences</code> (at most <code>(MIN_SEED_LOOKAHEAD + 1) * SLOTS_PER_EPOCH</code>, 64 on mainnet), as a JSON array or an SSZ list.
+<code>Eth-Consensus-Version</code> is optional and may be <code>fulu</code> or <code>gloas</code>, since a
+validator client submits during the epoch before the fork. Each entry runs the
+gossip rules in order; an entry already cached, identical, succeeds without a
+republish. Accepted entries are cached (the first per <code>(proposal slot, dependent root)</code> wins) and gossiped. If any entry fails the answer is <code>400</code>
+<code>{code, message, failures: [{index, message}]}</code> and the others were still
+published. The endpoint is not gated on the sync status. A node whose
+dependent block is unknown answers <code>ignore: unknown_block</code> for that entry.</li>
+<li><strong><code>POST /eth/v1/beacon/states/{state_id}/builders</code></strong> takes an optional JSON
+body <code>{ids?: [index | 0x pubkey], statuses?: [pending | active | exited]}</code>
+(empty or absent selects everything) and answers <code>{execution_optimistic, finalized, data: [{index, status, builder}]}</code> in registry order, integers
+quoted. An id naming no builder is omitted. <code>exited</code> is a set
+<code>withdrawable_epoch</code>, else <code>active</code> per <code>is_active_builder</code>, else <code>pending</code>.
+<code>400</code> for a malformed body, id or status, or a pre-gloas state; <code>404</code> for an
+unknown state. The Beacon API defines no <code>GET</code> form.</li>
+</ul>
+<p><code>POST /eth/v1/validator/builder_preferences</code> is not served (<code>404</code>).</p>
+<h3 id="sync-committee"><a class="header" href="#sync-committee">Sync committee</a></h3>
+<p>All four endpoints are JSON only (beacon-APIs lists no SSZ body for them), and
+read integers quoted or bare. All share one <code>SharedSyncCommitteePool</code>, which
+P2P fills from accepted gossip as well. None of it reaches the chain actor:
+sync committee votes have no fork-choice effect.</p>
+<ul>
+<li><strong><code>POST /eth/v1/beacon/pool/sync_committees</code></strong> takes a JSON array of
+<code>SyncCommitteeMessage</code>s and needs no <code>Eth-Consensus-Version</code>. Each is
+checked against the head state with the rules <code>sync_committee_{subnet_id}</code>
+gossip applies (the current slot; the validator holds a seat in the
+committee its slot names, which is the next committee at a period’s last
+slot; the signature), then pooled once per seat and published on every
+distinct subnet its seats sit on. One BLS verification per message, on a
+blocking thread. Not gated on syncing, like <code>pool/attestations</code>. A refused
+message comes back in an <code>IndexedErrorMessage</code> (<code>400</code>) as
+<code>{outcome}: {reason}</code> with its position, and the rest still go out. A body
+that is not a list of messages is a <code>400</code> with no <code>failures</code>; a dead network
+actor is a per-item failure.</li>
+<li><strong><code>GET /eth/v1/validator/sync_committee_contribution?slot=&amp;subcommittee_index=&amp;beacon_block_root=</code></strong>
+answers <code>{data: SyncCommitteeContribution}</code> (no <code>version</code>): the best pooled
+contribution for the key, extended by every pooled direct message at a
+position it does not cover. <code>404</code> when the pool holds nothing for it, <code>400</code>
+when <code>subcommittee_index</code> is not below <code>SYNC_COMMITTEE_SUBNET_COUNT</code>, and
+<code>503</code> while the node is syncing or when the block is optimistic or unknown
+(an aggregator must not sign over a root this node cannot vouch for).</li>
+<li><strong><code>POST /eth/v1/validator/contribution_and_proofs</code></strong> takes a JSON array of
+<code>SignedContributionAndProof</code>s. Each passes the checks
+<code>sync_committee_contribution_and_proof</code> gossip applies (current slot,
+subcommittee in range, a participant, the selection proof selects the
+aggregator, aggregator is in the subcommittee, and the selection proof,
+envelope and aggregate signatures) against a fresh seen cache, since P2P’s
+holds what peers sent. A valid one is pooled and gossiped; the failure shape
+is the same as above.</li>
+<li><strong><code>POST /eth/v1/validator/sync_committee_subscriptions</code></strong> takes
+<code>[{validator_index, sync_committee_indices, until_epoch}]</code>. The subnet of a
+position is <code>index / SYNC_SUBCOMMITTEE_SIZE</code>; entries are grouped by subnet
+keeping the latest <code>until_epoch</code> (exclusive), clamped to the end of the next
+sync committee period, and handed to P2P, which joins the subnets
+immediately. A position at or above <code>SYNC_COMMITTEE_SIZE</code> is a <code>400</code> and
+nothing is joined. A node forgets these on restart, so a client repeats them
+every epoch. <code>sync_committee_selections</code> (distributed validators) is not
+served; beacon-APIs lets a node leave it out.</li>
+</ul>
+<p><strong>Block production.</strong> The block at slot <code>N</code> packs only what is pooled for
+<code>(N - 1, parent_root)</code>: per subcommittee the best contribution, extended by
+pooled direct messages at uncovered positions. The result is verified exactly
+as <code>process_sync_aggregate</code> will check it, against the state the block is built
+on; if it fails, or nothing is pooled, the block carries the empty aggregate.
+Fulu (<code>blocks/{slot}</code>) and gloas (<code>produceBlockV4</code>) do the same, and the
+“retry without operations” fallback of each also drops the sync aggregate.</p>
+<h3 id="payload-timeliness-committee"><a class="header" href="#payload-timeliness-committee">Payload timeliness committee</a></h3>
+<ul>
+<li><strong><code>POST /eth/v1/validator/duties/ptc/{epoch}</code></strong> takes a JSON array of quoted
+validator indices (an empty array or a bad index is a <code>400</code>) and answers
+<code>{dependent_root, execution_optimistic, data: [{pubkey, validator_index, slot}]}</code>: one duty per validator, the first slot of the epoch whose committee
+seats it. An index with no seat, or unknown, gets none. The epoch may be at
+most one past the later of the head state’s and the wall clock’s epoch (else
+<code>400</code>). An epoch before the gloas fork answers <code>200</code> with an empty <code>data</code>, so
+a client can ask every epoch. A gloas head state answers from its
+<code>ptc_window</code>; an epoch the head has not caught up to, or the first gloas epoch
+under a fulu head, is answered from a copy of the head state advanced to the
+epoch’s first slot, crossing the gloas upgrade where it falls, on a blocking
+thread. A gloas epoch more than one before the head state’s is a <code>400</code>.
+<code>dependent_root</code> is defined as for attester duties. There is no <code>503</code>.</li>
+<li><strong><code>GET /eth/v1/validator/payload_attestation_data?slot=</code></strong> answers
+<code>{version: "gloas", data: {beacon_block_root, slot, payload_present, blob_data_available}}</code> as JSON, or the SSZ <code>PayloadAttestationData</code> on
+<code>Accept: application/octet-stream</code>, with <code>Eth-Consensus-Version: gloas</code>. The
+data is for the block of that very slot on the head’s chain; a slot with no
+such block (or whose block is not a gloas block) answers <code>204</code> with no body,
+which a client reads as “cast no vote”. A slot before the gloas fork is a
+<code>400</code>, and a node that is syncing answers <code>503</code>, as does one run without an
+execution client or whose block has an unvalidated execution payload behind
+it (the same rule as attestation data). <code>payload_present</code> is whether
+the block’s envelope reached this node before the slot’s start plus
+<code>PAYLOAD_DUE_BPS</code> of it, judged by arrival time (see
+<a href="./spec_deviations.html#payload_present-is-judged-by-the-envelopes-arrival-time">Spec Deviations</a>).
+<code>blob_data_available</code> is true when the bid commits to no blobs, the payload is
+verified, or every column this node custodies for the block is stored.</li>
+<li><strong><code>POST /eth/v1/beacon/pool/payload_attestations</code></strong> takes a JSON array of
+<code>PayloadAttestationMessage</code>s; <code>Eth-Consensus-Version</code> is optional and must be
+<code>gloas</code> when present. Each message passes the checks gossip applies to a
+peer’s (the current slot, a known block at the slot, committee membership,
+signature) against a fresh seen-cache. A valid one is pooled and gossiped; one
+already pooled is neither pooled nor gossiped again and still counts as
+accepted. A rejected one comes back in an <code>IndexedErrorMessage</code> (<code>400</code>) as
+<code>{outcome}: {reason}</code> with its position, and the rest still go out; a
+head-state cache miss is a per-item <code>ignore: state_unavailable</code>.</li>
+<li><strong><code>GET /eth/v1/beacon/pool/payload_attestations?slot=</code></strong> answers <code>{version: "gloas", data}</code> with the pool’s votes as the specification’s
+<code>PayloadAttestation</code>s, those of <code>slot</code> only when given: one aggregate per slot
+and <code>PayloadAttestationData</code>, a bit per seat of that slot’s committee
+(<code>get_ptc</code> on the head state) and the seats’ signatures aggregated, the way
+block production packs them. The pool itself keeps the individual messages.
+JSON only; a vote whose slot falls outside the head state’s committee window
+is left out.</li>
+</ul>
+<p>The payload attestation pool is shared with P2P, which fills it from accepted
+gossip, so a block this node builds carries the votes its peers sent too.</p>
+<p>A <code>cl_type: ethlambda</code> participant in our ethereum-package fork
+(<a href="https://github.com/lambdaclass/ethereum-package/tree/add-ethlambda"><code>lambdaclass/ethereum-package</code></a>,
+branch <code>add-ethlambda</code>) runs an ethlambda validator client that, by default,
+talks to this node alone, so every block its validators propose is one this
+node built.</p>
+<h3 id="encoding"><a class="header" href="#encoding">Encoding</a></h3>
+<p><strong>JSON is the default</strong>; SSZ is served on <code>Accept: application/octet-stream</code>,
+which is the order lighthouse serves. An <code>Accept</code> listing both is ranked by its
+<code>q</code> weights. Every response carrying a fork-versioned container also sets
+<code>Eth-Consensus-Version</code> to the lowercase fork name, in both encodings, since SSZ
+carries no type tag.</p>
+<p>JSON here follows the Beacon API’s own encoding, which is <strong>not</strong> the lean
+surface’s: every integer is a quoted decimal string, byte strings are
+<code>0x</code>-prefixed hex, and <code>Uint256</code> is quoted decimal rather than hex. Errors are
+<code>{"code": ..., "message": ...}</code>, where the lean surface uses <code>{"error": ...}</code>.</p>
+<p>Serving <code>/eth/v2/debug/beacon/states/finalized</code> as SSZ is what makes this client
+checkpoint-syncable from itself: it is the exact path
+<a href="./checkpoint_sync.html"><code>checkpoint_sync.rs</code></a> fetches from other clients.</p>
+<h3 id="get-ethv1beaconexecution_payload_envelopesblock_id"><a class="header" href="#get-ethv1beaconexecution_payload_envelopesblock_id"><code>GET /eth/v1/beacon/execution_payload_envelopes/{block_id}</code></a></h3>
+<p>Gloas moves a block’s execution payload into a separate signed envelope. This
+serves the one the node has verified, as <code>{version: "gloas", execution_optimistic, finalized, data}</code> JSON or as SSZ on <code>Accept: application/octet-stream</code>, with
+<code>Eth-Consensus-Version: gloas</code> either way. It is also what a checkpoint-syncing
+node asks for the payload of its anchor (see
+<a href="./checkpoint_sync.html"><code>checkpoint_sync.md</code></a>).</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Status</th><th>When</th></tr>
+</thead>
+<tbody>
+<tr><td><code>400</code></td><td><code>block_id</code> is malformed</td></tr>
+<tr><td><code>404</code></td><td>the block is unknown, or the node holds no envelope for it</td></tr>
+</tbody>
+</table>
+</div>
+<p>The second <code>404</code> is deliberately one status for several situations: the store
+keeps verified envelopes only, so a withheld payload, a payload not yet
+received and a pre-gloas block (which has no envelope; the specification’s
+error list names no other status for it) are indistinguishable here. A caller
+must read <code>404</code> as “unknown to this node”, not as “the payload is empty”.</p>
+<h3 id="execution_optimistic-under-gloas"><a class="header" href="#execution_optimistic-under-gloas"><code>execution_optimistic</code> under gloas</a></h3>
+<p>Before gloas a block’s payload ran inside the block, so the flag is whether the
+block is in the store’s optimistic set. From gloas on the payload is a separate
+object that may arrive late or never, and two rules share the flag:</p>
+<ul>
+<li>an <strong>envelope</strong> response is optimistic iff that payload’s verdict is not
+<code>VALID</code> (an unrecorded verdict reads as <code>NOT_VALIDATED</code>);</li>
+<li>a <strong>block, header, state or finality-checkpoints</strong> response for a gloas block
+is optimistic iff the latest FULL payload the block builds on is not <code>VALID</code>.
+The walk starts at the block’s parent: if the block’s bid names the parent’s
+payload as its parent block hash it reads the parent’s verdict, and otherwise
+it steps back to the parent and repeats. A pre-gloas block on the way reads
+the optimistic set. The block’s own payload does not count, so a withheld
+payload does not make the chain look unverified.</li>
+</ul>
+<p>Pre-gloas responses are unchanged. One helper implements both rules
+(<code>shared/optimistic.rs</code>) and every response that carries the flag goes through
+it.</p>
+<h3 id="get-ethv1configfork_schedule"><a class="header" href="#get-ethv1configfork_schedule"><code>GET /eth/v1/config/fork_schedule</code></a></h3>
+<p>The <code>Fork</code> objects of the <code>Config</code>’s schedule, oldest first, as
+<code>{previous_version, current_version, epoch}</code> with the epoch quoted. Phase0 is
+first, at epoch <code>0</code> and its own predecessor; every later fork whose epoch is not
+<code>FAR_FUTURE_EPOCH</code> follows, and an unscheduled fork is skipped without breaking
+the chain, so each entry’s <code>previous_version</code> is the one before it in the list.
+Nimbus’s validator client reads this every epoch, requires that linked-list
+shape, and marks a node it cannot decode as incompatible. Nimbus also compares
+<code>/eth/v1/config/spec</code> against its own constants before use: the 13 preset
+values, the 7 domain types, <code>SECONDS_PER_SLOT</code> (or <code>SLOT_DURATION_MS</code>, which
+this node does not report) and every fork’s <code>*_FORK_VERSION</code> and <code>*_FORK_EPOCH</code>,
+with altair scheduled. All are served (a unit test pins the list).</p>
+<h3 id="get-ethv1configspec"><a class="header" href="#get-ethv1configspec"><code>GET /eth/v1/config/spec</code></a></h3>
+<p>One flat object holding the network’s configuration, the compiled preset, and
+the specification’s constants, as the Beacon API asks. Validator clients depend
+on it: lighthouse’s refuses a beacon node whose <code>PRESET_BASE</code> does not match
+its own, and treats an absent key as a mismatch.</p>
+<p>The key set is lighthouse’s plus gloas’s preset and constant keys, read from
+<code>beacon::preset</code> and <code>beacon::constants</code> rather than typed here: <code>PTC_SIZE</code>,
+<code>MAX_PAYLOAD_ATTESTATIONS</code>, <code>MAX_BUILDER_DEPOSIT_REQUESTS_PER_PAYLOAD</code>,
+<code>MAX_BUILDER_EXIT_REQUESTS_PER_PAYLOAD</code>, <code>MAX_BUILDERS_PER_WITHDRAWALS_SWEEP</code>,
+the four gloas domains (<code>DOMAIN_BEACON_BUILDER</code>, <code>DOMAIN_PTC_ATTESTER</code>,
+<code>DOMAIN_PROPOSER_PREFERENCES</code>, <code>DOMAIN_BUILDER_DEPOSIT</code>), the builder
+withdrawal prefix and request types, and the <code>BUILDER_INDEX_*</code>,
+<code>BUILDER_PAYMENT_THRESHOLD_*</code> and <code>PAYLOAD_BUILDER_VERSION</code> constants. Gloas’s
+schedule, timing and churn keys are <code>Config</code> fields, so they were already
+reported. Three keys are left out because the specification does not define
+them (<code>GAS_LIMIT_ADJUSTMENT_FACTOR</code>, <code>RESP_TIMEOUT</code>, <code>TTFB_TIMEOUT</code>), and so are
+gloas’s <code>MAX_*_SIZE</code> preset keys, which bound gossip message sizes the node does
+not run on. Domain types and withdrawal prefixes are <code>0x</code>-prefixed hex;
+<code>VERSIONED_HASH_VERSION_KZG</code> is a decimal, as lighthouse reports it.
+<code>GENESIS_TIME</code> is absent: <code>/eth/v1/beacon/genesis</code> reports it.</p>
+<p>The configuration keys come from the <code>Config</code> the data directory was
+initialized with. Some of them (the custody and subnet counts, the
+<code>MAX_REQUEST_*</code> limits, <code>MAX_PAYLOAD_SIZE</code>, the snappy message domains,
+<code>MAXIMUM_GOSSIP_CLOCK_DISPARITY</code>) the node runs on compile-time constants for,
+rather than reading them from <code>Config</code>. Startup refuses a network whose
+<code>config.yaml</code> sets any of them to a different value (see
+<a href="./cli.html"><code>cli.md</code></a>), so what this endpoint reports is what the node uses.
+<code>CONFIG_NAME</code> is the stored name: a resume under a renamed <code>config.yaml</code> warns
+and keeps it.</p>
+<h3 id="accepted-ids-and-three-that-are-refused"><a class="header" href="#accepted-ids-and-three-that-are-refused">Accepted ids, and three that are refused</a></h3>
+<p><code>block_id</code> and <code>state_id</code> accept <code>head</code>, <code>finalized</code>, <code>justified</code>, a slot
+number, and a <code>0x</code>-prefixed 32-byte root. Two cases are deliberate refusals,
+both recorded in <a href="./spec_deviations.html">Spec Deviations</a>:</p>
+<ul>
+<li><strong><code>genesis</code></strong> is a <code>404</code> on either id. <code>Table::BlockRoots</code> indexes the
+canonical branch above the store’s anchor, and the anchor’s own slot is never
+written to it; a checkpoint-synced directory has no genesis block either way.</li>
+<li><strong>A <code>state_id</code> given as a <code>0x…</code> root</strong> is a <code>404</code>: states are keyed by <em>block</em>
+root here, with no reverse index. The refusal names the ids that do work.</li>
+</ul>
+<p>The <strong>anchor’s own slot</strong> does resolve, despite being absent from that index:
+the lookup falls back to the roots the store can name and accepts one only when
+the block under it really sits at that slot. This matters because it is the
+slot a checkpoint-syncing peer asks for right after reading the finalized
+state. A slot the store holds nothing at is still a <code>404</code>.</p>
+<p><code>/eth/v1/node/identity</code> reports the peer id, the ENR discv5 publishes, and the
+node’s QUIC, TCP and discv5 multiaddrs. The multiaddrs need
+<code>--discovery.advertise-ip</code>, since a node bound to <code>0.0.0.0</code> does not know the
+address peers reach it on; without the flag they are empty and the ENR carries
+no IP. <code>metadata</code> is the <code>MetaData</code> the node answers peers with over req/resp,
+read at request time, so <code>syncnets</code> and <code>seq_number</code> follow the sync committee
+subnets a validator client asks for. That <code>seq_number</code> versions <code>MetaData</code>
+alone: the p2p specification counts it separately from the ENR’s <code>seq</code>.</p>
+<h3 id="get-ethv1events"><a class="header" href="#get-ethv1events"><code>GET /eth/v1/events</code></a></h3>
+<p>The Beacon API eventstream: the same Server-Sent Events stream as
+<a href="#get-leanv0events"><code>/lean/v0/events</code></a> (topic on the <code>event:</code> line, payload on
+<code>data:</code>, one shared best-effort ring, <code>: error - dropped N messages</code> on a gap),
+with the Beacon API’s own topics and payloads. The response also sets
+<code>X-Accel-Buffering: no</code>, so a reverse proxy does not hold events back.</p>
+<pre><code class="language-bash">curl -N 'http://127.0.0.1:5052/eth/v1/events?topics=head&amp;topics=block,finalized_checkpoint'
+</code></pre>
+<p><code>topics</code> is required, and may be repeated (<code>?topics=head&amp;topics=block</code>, the
+specification’s form) or comma-separated (<code>?topics=head,block</code>, which
+lighthouse also accepts). Duplicates collapse. A missing or empty <code>topics</code>, or
+a name that is not a Beacon API topic, is a <code>400</code> in the Beacon API error shape:
+<code>{"code":400,"message":"Invalid topic: weather_forecast"}</code>.</p>
+<p><strong>Accepted is not emitted.</strong> Every topic in the specification is accepted, so
+a validator client subscribing to several at once is not turned away, but only
+these are ever sent:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Event</th><th>Payload</th><th>Emitted when</th></tr>
+</thead>
+<tbody>
+<tr><td><code>head</code></td><td><code>{"slot":"10", "block":"0x…", "state":"0x…", "epoch_transition":false, "previous_duty_dependent_root":"0x…", "current_duty_dependent_root":"0x…", "execution_optimistic":false}</code></td><td>The head changed, and is within 32 slots of the wall clock</td></tr>
+<tr><td><code>block</code></td><td><code>{"slot":"10", "block":"0x…", "execution_optimistic":false}</code></td><td>A block is imported</td></tr>
+<tr><td><code>block_gossip</code></td><td><code>{"slot":"10", "block":"0x…"}</code></td><td>A block passed gossip validation, or was published through <code>POST /eth/v2/beacon/blocks</code></td></tr>
+<tr><td><code>finalized_checkpoint</code></td><td><code>{"block":"0x…", "state":"0x…", "epoch":"2", "execution_optimistic":false}</code></td><td>The finalized checkpoint advanced</td></tr>
+<tr><td><code>chain_reorg</code></td><td><code>{"slot":"200", "depth":"50", "old_head_block":"0x…", "new_head_block":"0x…", "old_head_state":"0x…", "new_head_state":"0x…", "epoch":"2", "execution_optimistic":false}</code></td><td>The new head does not descend from the previous one</td></tr>
+<tr><td><code>attestation</code></td><td>the aggregate’s <code>Attestation</code></td><td>An aggregate passed the <code>beacon_aggregate_and_proof</code> rules: accepted from gossip, or submitted through <code>POST /eth/v2/validator/aggregate_and_proofs</code></td></tr>
+<tr><td><code>data_column_sidecar</code></td><td><code>{"block_root":"0x…", "index":"1", "slot":"1"}</code></td><td>A column this node custodies is stored, from any source</td></tr>
+</tbody>
+</table>
+</div>
+<p>Never emitted: <code>single_attestation</code> (subnet votes are verified and relayed but
+never reach the chain actor), the operation topics (<code>voluntary_exit</code>,
+<code>proposer_slashing</code>, <code>attester_slashing</code>, <code>bls_to_execution_change</code>,
+<code>contribution_and_proof</code>: no operation pools), <code>payload_attributes</code>, the light
+client topics, <code>blob_sidecar</code>, and <code>head_v2</code> with every other gloas topic (this
+build stops at fulu).</p>
+<p>How head and finality events behave:</p>
+<ul>
+<li><strong>One <code>head</code> per head recompute.</strong> The chain actor recomputes the head once
+per tick and once per import cascade, and diffs it against the head it last
+reported. A cascade importing several blocks announces each <code>block</code>, then a
+single <code>head</code> for where it ended.</li>
+<li><strong>Any head change counts</strong>, including one no block caused (a tick’s votes
+moving the head to a sibling, or an execution client’s <code>INVALID</code> verdict
+moving it back to an ancestor). Lighthouse reports only the <code>chain_reorg</code> for
+those; Prysm reports both, as this node does.</li>
+<li><strong>Stale heads are not reported.</strong> A head more than 32 slots behind the wall
+clock (catch-up) sends no <code>head</code>; <code>block</code> events still show progress.
+<code>chain_reorg</code> and <code>finalized_checkpoint</code> are not gated.</li>
+<li><strong>Order:</strong> each <code>block</code> as it imports, then <code>chain_reorg</code>, <code>head</code>,
+<code>finalized_checkpoint</code>.</li>
+<li><code>epoch_transition</code> is whether the head’s epoch is later than the previous
+head’s. The dependent roots follow the specification, with the genesis block
+root on underflow (epochs 0 and 1).</li>
+<li><code>chain_reorg.depth</code> is how many slots the previous head sat above the two
+heads’ common ancestor (lighthouse’s definition).</li>
+<li><code>execution_optimistic</code> is reported as it is, optimistic heads included
+(lighthouse suppresses those <code>head</code> events; Prysm sends them flagged).</li>
+</ul>
+<p>An aggregate this node’s own validator client submits reaches the chain actor
+too: gossip never delivers a node its own messages, so
+<code>POST /eth/v2/validator/aggregate_and_proofs</code> hands each accepted one to the
+actor after gossiping it. That is also what puts this node’s own aggregates
+into its fork choice.</p>
+<p>Event payloads are built only while at least one client is connected, whatever
+topics that client asked for; with none, the stream costs nothing.</p>
 <h2 id="metrics--debug-server-5054"><a class="header" href="#metrics--debug-server-5054">Metrics &amp; Debug Server (<code>:5054</code>)</a></h2>
 <div class="table-wrapper">
 <table>
@@ -420,7 +1100,7 @@ curl -X POST http://127.0.0.1:5052/lean/v0/admin/aggregator \
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="lmd_ghost.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="cli.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
@@ -434,7 +1114,7 @@ curl -X POST http://127.0.0.1:5052/lean/v0/admin/aggregator \
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="lmd_ghost.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="cli.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
