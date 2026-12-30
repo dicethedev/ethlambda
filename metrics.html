@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5c34d081.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-dd44a827.js"></script>
+        <script src="toc-9a57c7a9.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -180,7 +180,7 @@
                 <div id="mdbook-content" class="content">
                     <main>
                         <h1 id="metrics"><a class="header" href="#metrics">Metrics</a></h1>
-<p>We collect various metrics and serve them via a Prometheus-compatible HTTP endpoint at <code>http://&lt;http_address&gt;:&lt;metrics_port&gt;/metrics</code> (default: <code>http://127.0.0.1:5054/metrics</code>).</p>
+<p>We collect various metrics and serve them via a Prometheus-compatible HTTP endpoint at <code>http://&lt;metrics_address&gt;:&lt;metrics_port&gt;/metrics</code>, where the address is <code>--http-address</code>’s unless <code>--metrics-address</code> is set (default: <code>http://127.0.0.1:5054/metrics</code>).</p>
 <p>For the Lean Chain, a ready-to-use Grafana + Prometheus monitoring stack with pre-configured <a href="https://github.com/leanEthereum/leanMetrics">leanMetrics</a> dashboards is available in <a href="https://github.com/blockblaz/lean-quickstart">lean-quickstart</a>.</p>
 <p>The Lean Chain’s metrics follow <a href="https://github.com/leanEthereum/leanMetrics/blob/2719baad8351c9ad5eaf3c8621f33fcec20a1dc7/metrics.md">the leanMetrics specification</a>, with some metrics not yet implemented. The Beacon Chain side has no such specification: its own metrics are among the <a href="#custom-metrics-non-leanmetrics">Custom Metrics</a> (the “Beacon” sections and Data Column Sidecars), and the validator client’s are under <a href="#validator-client">Validator client</a>. We have a full list of implemented metrics below, with a checkbox indicating whether each metric is currently supported or not.</p>
 <h2 id="node-info-metrics"><a class="header" href="#node-info-metrics">Node Info Metrics</a></h2>
@@ -274,6 +274,10 @@ phases it contains.</p>
 </tbody>
 </table>
 </div>
+<p><code>lean_head_slot</code>, <code>lean_current_slot</code>, <code>lean_safe_target_slot</code>,
+<code>lean_latest_justified_slot</code> and <code>lean_latest_finalized_slot</code> are read from the
+store before the metrics server starts, so a node resuming a data directory
+never reports slot 0 for them.</p>
 <h2 id="state-transition-metrics"><a class="header" href="#state-transition-metrics">State Transition Metrics</a></h2>
 <div class="table-wrapper">
 <table>
@@ -358,6 +362,38 @@ phases it contains.</p>
 </tbody>
 </table>
 </div>
+<h3 id="gossip-traffic"><a class="header" href="#gossip-traffic">Gossip Traffic</a></h3>
+<p>Read from gossipsub’s own counters at each scrape
+(<code>crates/net/p2p/src/gossipsub/byte_metrics.rs</code>), on both wires. Not part
+of the leanMetrics spec, and without its <code>lean_</code> prefix: Lighthouse and Grandine
+export all three under these names, Prysm the sent one, and Teku the sent and
+received ones behind its own <code>libp2p_gossip_</code>. Lighthouse and Grandine keep one
+series per full topic name (label <code>hash</code>, or <code>topic_hash</code> for sent bytes), so a
+query by topic differs there.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th><th>Buckets</th></tr>
+</thead>
+<tbody>
+<tr><td><code>gossipsub_topic_msg_sent_bytes_total</code></td><td>Counter</td><td>Bytes of gossip messages sent, published and forwarded alike</td><td>When gossipsub queues a message, once per peer</td><td>topic</td><td></td></tr>
+<tr><td><code>gossipsub_topic_msg_recv_bytes_total</code></td><td>Counter</td><td>Bytes of gossip messages received, first copies only</td><td>On the first copy of each message</td><td>topic</td><td></td></tr>
+<tr><td><code>gossipsub_topic_msg_recv_bytes_unfiltered_total</code></td><td>Counter</td><td>Bytes of gossip messages received, duplicates included</td><td>On every copy</td><td>topic</td><td></td></tr>
+</tbody>
+</table>
+</div>
+<p><code>topic</code> is the topic kind: every subnet of a family shares a label, and so do a
+topic’s fork digests. A kind appears once a message was counted on it.</p>
+<p>A message counts as gossipsub encodes it: the snappy-compressed payload and the
+topic name. Gossipsub’s control messages, stream framing and encryption, and
+req/resp, are not in here, so the sums are below what the network interface
+reports. A message counted as sent can still be dropped from a slow peer’s queue.</p>
+<p>Only topics this node has joined are counted. What it publishes on a subnet it
+has not joined, such as the columns of its own block outside its custody, is
+missing from <code>gossipsub_topic_msg_sent_bytes_total</code>.</p>
+<pre><code class="language-promql"># Copies received per message that was new, by topic, weighted by size
+rate(gossipsub_topic_msg_recv_bytes_unfiltered_total[5m]) / rate(gossipsub_topic_msg_recv_bytes_total[5m])
+</code></pre>
 <h3 id="peer-discovery"><a class="header" href="#peer-discovery">Peer Discovery</a></h3>
 <p>See <a href="./discovery.html">Peer discovery</a>, which is always on for <code>beacon</code> and
 opt-in (<code>--discovery.enable</code>) for <code>node</code>. Counts dials
@@ -372,9 +408,16 @@ here: a discovery dial that succeeds or fails shows up in
 </thead>
 <tbody>
 <tr><td><code>lean_discovered_peers_dialed_total</code></td><td>Counter</td><td>Peers dialed as a result of discv5 discovery</td><td>On dialing a discovered peer</td><td></td></tr>
+<tr><td><code>lean_discovery_subnet_hunt_peers_total</code></td><td>Counter</td><td>Peers found by discv5 subnet hunts, for subscribed attestation subnets short of peers</td><td>On each subnet hunt, by the peers it handed the dial loop</td><td></td></tr>
+<tr><td><code>lean_dials_denied_total</code></td><td>Counter</td><td>Dials refused by this node’s own limits, by the class the dial was submitted under and the limit that refused</td><td>On a dial refused, before it goes out or once its connection is up</td><td>class=ordinary,targeted,bootnode<br>cause=class_budget,prefix,connections,other</td></tr>
+<tr><td><code>lean_denied_candidates_dropped_total</code></td><td>Counter</td><td>Discovered peers given up on after this node’s own limits kept refusing the dial</td><td>On the seventh refusal in a row, or with 32 already waiting</td><td></td></tr>
 </tbody>
 </table>
 </div>
+<p>A refused dial is tried again after 1 s, doubling, so <code>lean_dials_denied_total</code>
+climbing on its own is a budget in use, not peers lost. <code>class_budget</code> says which
+share of the dials in flight is full. <code>prefix</code> says one host or one IPv6 /64 is
+offering more peers than this node takes from it.</p>
 <h3 id="transport-mix"><a class="header" href="#transport-mix">Transport Mix</a></h3>
 <p>Which transport actually carried each established connection, read off the
 connection’s own multiaddr rather than off the address we dialed: libp2p races a
@@ -408,10 +451,14 @@ inference. A <code>goodbye</code> is the peer stating why it is dropping us, and
 readings that matter are indistinguishable from the socket alone:
 <code>too_many_peers</code> means the peer had no room, while <code>bad_score</code>, <code>banned</code> and
 <code>banned_ip</code> mean it decided against <em>this node</em>, and those call for opposite
-responses. It has no <code>direction</code> label because <code>goodbye/1</code> is registered
-inbound-only; ethlambda never sends one. The reason is a <code>u64</code> off the wire, so
-the labels are a fixed set with <code>other</code> as the residue: a remote must not be
+responses. It counts only what peers sent, so it has no <code>direction</code> label: the
+one <code>goodbye</code> ethlambda sends, to a peer on another fork digest, is counted by
+<code>lean_beacon_status_digest_mismatch_total</code>. The reason is a <code>u64</code> off the wire,
+so the labels are a fixed set with <code>other</code> as the residue: a remote must not be
 able to choose this node’s metric cardinality.</p>
+<p><code>lean_peers_closed_total</code> is the other side: peers this node disconnected, and
+for what. See
+<a href="./beacon_wire.html#how-long-a-peer-may-stay">How long a peer may stay</a>.</p>
 <p><code>lean_peer_disconnect_cause_total</code> covers the closes that carry no <code>goodbye</code>,
 read off the <code>ConnectionError</code> variant and the error types inside it. It is
 charged on the same event as the specified counter, once per peer fully
@@ -434,6 +481,7 @@ the socket error beneath the muxer where there is one (<code>unexpected_eof</cod
 </thead>
 <tbody>
 <tr><td><code>lean_peer_goodbye_total</code></td><td>Counter</td><td>Goodbye messages received, by the reason code the peer sent</td><td>On receiving a <code>goodbye/1</code></td><td>reason=unknown,client_shutdown,irrelevant_network,fault,unable_to_verify_network,too_many_peers,bad_score,banned,banned_ip,other</td></tr>
+<tr><td><code>lean_peers_closed_total</code></td><td>Counter</td><td>Peers disconnected for giving no Status, answering nothing, or being on another network</td><td>Once per close, when this node begins it (a repeated disconnect or the end of its <code>Goodbye</code> adds nothing)</td><td>reason=no_status,unresponsive,other_network</td></tr>
 <tr><td><code>lean_peer_disconnect_cause_total</code></td><td>Counter</td><td>Closed peer connections by the cause libp2p reported for the close</td><td>On a peer’s last connection closing</td><td>direction=inbound,outbound<br>cause=clean_close,keep_alive_timeout,connection_reset,connection_aborted,broken_pipe,not_connected,timed_out,unexpected_eof,quic_application_close,quic_transport_close,quic_reset,quic_timed_out,quic_local_close,quic_other,yamux_closed,yamux_other,mplex_other,io_other</td></tr>
 </tbody>
 </table>
@@ -469,6 +517,7 @@ samples nothing and publishes no series here.</p>
 <tr><td><code>lean_peers_by_direction</code></td><td>Gauge</td><td>Connected peers by the direction the connection was opened in</td><td>On every connection established and closed</td><td>direction=inbound,outbound</td></tr>
 <tr><td><code>lean_swarm_established_connections</code></td><td>Gauge</td><td>Established connections as libp2p itself counts them</td><td>On the swarm’s own metric tick</td><td>direction=inbound,outbound</td></tr>
 <tr><td><code>lean_custody_column_peers</code></td><td>Gauge</td><td>Connected peers known to custody each data column this node samples</td><td>On every connection established and closed, and whenever a peer’s custody is recorded from its <code>metadata/3</code> answer or its ENR <code>cgc</code></td><td>column=<code>&lt;index&gt;</code></td></tr>
+<tr><td><code>lean_sync_peers_held_back</code></td><td>Gauge</td><td>Peers whose <code>Status</code> head does not count towards the sync gate’s network head: suspects (range blocks that never imported, or range requests that kept failing), peers cooling down from a failed range request, and connected peers whose latest <code>Status</code> head sat past the wall clock and is no older than a report’s lifetime (each peer under one reason). Suspects and cooling peers include peers since disconnected, whose history outlives the connection. A count that keeps climbing while the node reads as syncing is fresh identities claiming a lead; <code>future</code> for most connected peers points at this node’s own clock running slow</td><td>On every publish of the network head, at least once a slot</td><td>reason=suspect,cooling,future</td></tr>
 </tbody>
 </table>
 </div>
@@ -479,9 +528,10 @@ samples nothing and publishes no series here.</p>
 <p><code>parent_wait</code> and <code>columns_wait</code> are separate sections rather than one “pending”, so a block held for its parent and a block held for its custody columns never collapse into the same number. An absent <code>columns_wait</code> still has two readings, and only the log separates them: its <code>da_complete_on_arrival</code> field says whether the columns were never missing, or landed while the block was held for its parent.</p>
 <p>The bookkeeping an import triggers (chain-event emission, the finality eviction sweep, the gauge refresh including a RocksDB size estimate per table) has no section of its own. It is charged to the section it follows, which is <code>fc_head</code> on lean and <code>block_atts</code> on beacon. Those three were sections once: across 5248 imports on a mainnet follower none of them reached a millisecond, so they were three rows that never moved in every tree and three label values that never said anything. The work is still counted, just where it happens.</p>
 <p><code>decode</code> is a gossip-only section, so <code>queue</code> is the only one a fetched block crosses before the chain actor. The req/resp codec has already turned the bytes into a block before any handler sees one, leaving no decode boundary to take; the path reports nothing rather than a zero, since a zero reads as free work rather than as unmeasured work and would drag the decode histogram down with samples that measured nothing. Two consequences: <code>decode</code> is a gossip population even though the <code>source</code> label allows <code>sync</code>, and a fetched block’s <code>total</code> starts later in its life than a gossiped block’s, having never counted the request round trip at all.</p>
-<p>On the beacon wire, <code>decode</code> for <code>source="gossip"</code> spans more than its name says. <code>BlockArrival::decode_start</code> is still the wire arrival, but <code>handed_off</code> is stamped only once the block has a gossip verdict, so the section also covers the cheap, stateless checks, the stateful check’s own <code>spawn_blocking</code> task, and the verdict’s trip back through the p2p actor’s mailbox. There is no wait for a free validation slot to attribute here either: <code>try_acquire_owned</code> never blocks, and a message arriving with none free is reported <code>Ignore(Overloaded)</code> (and still forwarded to the chain actor) rather than queued. A rising <code>decode</code> on the beacon wire alone therefore does not mean decoding got slower; check <code>lean_beacon_gossip_validation_seconds</code> before assuming so.</p>
-<p><code>engine</code> and <code>fcu</code> are execution-client round trips. They are I/O waits rather than work, so a node whose import time is dominated by them is waiting on its execution client, not spending CPU.</p>
-<p>The <code>source</code> label has two values, <code>gossip</code> and <code>sync</code> (req/resp backfill). Two populations are deliberately absent. A block re-delivered to itself because its slot had not started reports under the source it first arrived on, since the hold is already visible as its <code>defer</code> section and a third label value would take the block out of the population it belongs to for every section it has left. A block this node built itself is not measured at all: it crossed no wire, so it has no <code>decode</code> and an empty <code>queue</code> taken when the import began. Both still appear in the log, which names them <code>deferred</code> and <code>local</code>.</p>
+<p>On the beacon wire, <code>decode</code> for <code>source="gossip"</code> spans more than its name says. <code>BlockArrival::decode_start</code> is still the wire arrival, but <code>handed_off</code> is stamped only once the block has a gossip verdict, so the section also covers the cheap, stateless checks, the stateful check’s own <code>spawn_blocking</code> task, and the verdict’s trip back through the p2p actor’s mailbox. There is no wait for a free validation slot to attribute here either: <code>try_acquire_owned</code> never blocks, and a message arriving with none free is reported <code>Ignore(Overloaded)</code> rather than queued. A block reported that way never reaches the chain actor, so it contributes no import timing at all. A rising <code>decode</code> on the beacon wire alone therefore does not mean decoding got slower; check <code>lean_beacon_gossip_validation_seconds</code> before assuming so.</p>
+<p><code>el_wait</code> and <code>fcu</code> are execution-client waits. They are I/O waits rather than work, so a node whose import time is dominated by them is waiting on its execution client, not spending CPU. <code>el_wait</code> is only the part of the <code>engine_newPayload</code> question the import could not hide behind its own state transition: building the request (a copy of the payload), plus whatever of the round trip was left once that transition finished. For a block whose answer arrived first it is the request’s construction alone; how often that is the case depends on the execution client being faster than the transition. The round trip itself is <code>lean_engine_new_payload_seconds</code>. The transition that ran meanwhile is <code>cl</code> whether or not the import used it, and the log line’s <code>speculation</code> field says which (<code>used</code>, <code>discarded_invalidated</code>, <code>discarded_held</code> or <code>discarded_mismatch</code>), so a block whose <code>store</code> holds a second transition says so.</p>
+<p>Before lambdaclass/ethlambda#917 a beacon block reported <code>engine</code> where it now reports <code>el_wait</code>, and one <code>stf</code> section where it now reports <code>cl</code> and <code>store</code> (<code>stf</code> was <code>cl</code> plus <code>store</code>, less <code>writer_wait</code>). A query over both needs both names; lean’s <code>stf</code> is unchanged.</p>
+<p>The <code>source</code> label has three values: <code>gossip</code>, <code>sync</code> (req/resp backfill), and <code>local</code>, a proposal a validator client published through this node’s Beacon API. Two populations are deliberately absent. A block re-delivered to itself because its slot had not started reports under the source it first arrived on, since the hold is already visible as its <code>defer</code> section and a label value of its own would take the block out of the population it belongs to for every section it has left. A block a lean node built itself is not measured at all: it crossed no wire, so it has no <code>decode</code> and an empty <code>queue</code> taken when the import began. Both still appear in the log, which names them <code>deferred</code> and <code>local</code>.</p>
 <p>Series appear as blocks arrive rather than being seeded, since a third of the phases are beacon-only and a lean node can never write to them.</p>
 <div class="table-wrapper">
 <table>
@@ -490,6 +540,8 @@ samples nothing and publishes no series here.</p>
 </thead>
 <tbody>
 <tr><td><code>lean_block_import_phase_seconds</code></td><td>Histogram</td><td>Time one section of a block’s import, or of the arrival carrying it, took</td><td>Per section that ran, on each import, hold or failure</td><td>phase (see below); source=gossip,sync</td><td>0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 32</td></tr>
+<tr><td><code>lean_engine_speculation_total</code></td><td>Counter</td><td>State transitions the chain actor ran while the <code>engine_newPayload</code> round trip was in flight, by what became of them</td><td>Per beacon block asked of an execution client that has its parent’s post-state and passes the checks <code>on_block</code> makes before its transition (not from the future, past the finalized epoch’s start, on the finalized chain); a block refused by one of those is asked about but gets no speculation and is not counted</td><td>outcome=used,discarded_invalidated,discarded_held,discarded_mismatch</td><td></td></tr>
+<tr><td><code>lean_engine_new_payload_seconds</code></td><td>Histogram</td><td>Time the execution client took to answer <code>engine_newPayload*</code>, from the request to the answer, retry ladder included: a pre-gloas block’s payload, or from gloas on the payload an envelope reveals. For a block the import runs the state transition meanwhile, so this is the execution client’s processing time, not what the import waited (the <code>el_wait</code> phase)</td><td>Per request sent: each pre-gloas beacon block, and each gloas envelope that passed its consensus checks</td><td>outcome=valid,optimistic,invalidated,no_verdict (<code>no_verdict</code>: the whole retry ladder with no answer, or one attempt answered with a JSON-RPC error, which is not retried)</td><td>0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 32</td></tr>
 <tr><td><code>lean_block_import_cascade_blocks</code></td><td>Histogram</td><td>Blocks one arrival put through the import path (attempts, so a block that ends held or pended counts)</td><td>Once per arriving block message</td><td></td><td>1, 2, 3, 5, 8, 16, 32, 64, 128</td></tr>
 </tbody>
 </table>
@@ -510,11 +562,13 @@ samples nothing and publishes no series here.</p>
 <tr><td><code>cascade_wait</code></td><td>Between the parent’s import finishing and this block being popped off the cascade queue</td><td>both</td></tr>
 <tr><td><code>da_check</code></td><td>The custody-column availability check itself, not the wait</td><td>beacon</td></tr>
 <tr><td><code>columns_wait</code></td><td>Held because custody columns had not all arrived</td><td>beacon</td></tr>
-<tr><td><code>engine</code></td><td>The <code>engine_newPayload</code> round trip, including its retry ladder</td><td>beacon</td></tr>
+<tr><td><code>cl</code></td><td>Beacon: the block’s state transition, computed ahead of <code>fork_choice::on_block</code>, during the <code>engine_newPayload</code> round trip when there is one. It counts a transition that was then discarded (an <code>INVALIDATED</code> verdict, which makes <code>store</code> run it again) or whose block was held. At an epoch’s first block it also builds the new checkpoint’s balances and the unslashed target balances, which <code>store</code> would otherwise build</td><td>beacon</td></tr>
+<tr><td><code>el_wait</code></td><td>What the <code>engine_newPayload</code> question cost beyond the state transition that ran meanwhile: building and sending the request (a copy of the payload), and the wait for the verdict left once that transition finished. Observed as <code>0</code> for every block with no request to send (no execution client, pre-merge, gloas), and as the request’s construction alone for a block whose answer was in before the transition finished. Larger when the execution client was slower than the transition, or gave no answer (the rest of its retry ladder, block held)</td><td>beacon</td></tr>
 <tr><td><code>verify_struct</code></td><td>Participant bounds checks and pubkey resolution</td><td>lean</td></tr>
 <tr><td><code>verify_crypto</code></td><td>The leanVM multi-message aggregate verification</td><td>lean</td></tr>
-<tr><td><code>stf</code></td><td>The state transition. On beacon this bundles the transition and the state root, and excludes <code>writer_wait</code>, which is nested inside it</td><td>both</td></tr>
-<tr><td><code>writer_wait</code></td><td>Beacon only: the importer’s blocking hand-off of the post-state to the storage crate’s background writer, which waits while the writer’s queue is full. Subtracted from <code>stf</code>, so <code>stf</code> and <code>writer_wait</code> do not overlap</td><td>beacon</td></tr>
+<tr><td><code>stf</code></td><td>Lean: the state transition</td><td>lean</td></tr>
+<tr><td><code>store</code></td><td>Beacon: <code>fork_choice::on_block</code> given the <code>cl</code> transition, after the verdict: the block, its post-state and its fork-choice node written to the store, timeliness and the proposer boost, gloas’s payload attestations, the checkpoints and the unrealized justification. Excludes <code>writer_wait</code>, which is nested inside it</td><td>beacon</td></tr>
+<tr><td><code>writer_wait</code></td><td>Beacon only: the importer’s blocking hand-off of the post-state to the storage crate’s background writer, which waits while the writer’s queue is full. Subtracted from <code>store</code>, so <code>store</code> and <code>writer_wait</code> do not overlap</td><td>beacon</td></tr>
 <tr><td><code>db_write</code></td><td>The block write and handing the post-state off to the storage crate’s background writer; the state’s own encode/diff/commit cost is <code>lean_state_write_seconds</code> instead, not this row</td><td>lean</td></tr>
 <tr><td><code>fc_head</code></td><td><code>update_head</code></td><td>lean</td></tr>
 <tr><td><code>block_atts</code></td><td>Replaying the block’s own attestations and slashings into fork choice</td><td>beacon</td></tr>
@@ -534,6 +588,19 @@ samples nothing and publishes no series here.</p>
 <tr><td><code>prune</code></td><td><code>prune_old_data</code> after the cascade (lean)</td></tr>
 <tr><td><code>get_head</code></td><td><code>fork_choice::get_head</code> (beacon)</td></tr>
 <tr><td><code>fcu</code></td><td>The <code>engine_forkchoiceUpdated</code> round trip (beacon)</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="block-telemetry"><a class="header" href="#block-telemetry">Block Telemetry</a></h3>
+<p>Present only with <code>--telemetry.clickhouse-url</code>; see <a href="./telemetry.html">Block telemetry</a>. Both series are published at zero at startup, so a node whose inserts never succeed shows a rising failure count next to zero inserted rows instead of no series.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th></tr>
+</thead>
+<tbody>
+<tr><td><code>lean_telemetry_rows_total</code></td><td>Counter</td><td><code>block_events</code> rows, by what became of them</td><td>On every successful insert, and on every row dropped (channel full, backlog past its cap, a batch ClickHouse refused, or rows the shutdown flush could not deliver)</td><td>outcome=inserted,dropped</td></tr>
+<tr><td><code>lean_telemetry_insert_failures_total</code></td><td>Counter</td><td>Failed ClickHouse insert attempts, refusals included</td><td>On every failed insert; a failed best-effort schema statement alone is not counted</td><td></td></tr>
 </tbody>
 </table>
 </div>
@@ -569,10 +636,24 @@ samples nothing and publishes no series here.</p>
 <tr><td><code>lean_table_bytes</code></td><td>Gauge</td><td>Estimated byte size of a storage table (key + value bytes)</td><td>After each processed block (one update per table); retains its previous value on empty slots</td><td>table=<code>&lt;table_name&gt;</code></td></tr>
 <tr><td><code>lean_state_write_queue_depth</code></td><td>Gauge</td><td>States handed to the background writer but not yet committed</td><td>On every hand-off and on every commit</td><td></td></tr>
 <tr><td><code>lean_state_write_seconds</code></td><td>Histogram</td><td>Time the background writer spends encoding, diffing and committing one state</td><td>Per state written</td><td></td></tr>
-<tr><td><code>lean_state_cache_lookups_total</code></td><td>Counter</td><td>State cache lookups, by the <code>Store</code> method that made them, the kind of state asked for, and whether the cache held it</td><td>On every <code>get_state</code> (and the writer’s own parent read), <code>has_state</code> and <code>cached_state</code> call</td><td>method=get_state,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss</td></tr>
+<tr><td><code>lean_state_cache_lookups_total</code></td><td>Counter</td><td>State cache lookups, by the <code>Store</code> method that made them, the kind of state asked for, and whether the cache held it</td><td>On every <code>get_state</code> (and the writer’s own parent read), <code>get_state_without_caching</code> (the Beacon API’s reads of states it serves), <code>has_state</code> (<code>has_state_at</code> included) and <code>cached_state</code> call</td><td>method=get_state,get_state_without_caching,has_state,cached_state<br>kind=block,checkpoint<br>result=hit,miss</td></tr>
+<tr><td><code>lean_state_rebuilds_total</code></td><td>Counter</td><td>Block states read back from storage after missing the cache and the write buffer, by whether the read did the rebuild or waited on one already under way for that root</td><td>On every <code>get_state</code> or <code>get_state_without_caching</code> miss (and the writer’s own parent read) that reads a state back from storage, or takes the state a rebuild under way read; a miss that finds no state, finds it cached by the time it leads, or fails counts as neither. Both roles are seeded at zero</td><td>role=led,joined</td></tr>
+<tr><td><code>lean_beacon_proto_array_rebuilds_total</code></td><td>Counter</td><td>Full rebuilds of the cached beacon fork-choice weights, by what made the cache stale</td><td>On a head computation that found the cache stale or not following its inputs</td><td>reason=unbuilt,prune,removal,balances,rules,coverage,link,underflow</td></tr>
+<tr><td><code>lean_beacon_proto_array_rebuild_seconds</code></td><td>Histogram</td><td>Time to rebuild the cached beacon fork-choice weights from every latest message</td><td>Per rebuild</td><td></td></tr>
 </tbody>
 </table>
 </div>
+<p><strong><code>lean_beacon_proto_array_rebuilds_total</code> should move about once per epoch.</strong>
+The beacon head computation reads vote weights the store keeps current as votes
+arrive, and rebuilds them from every latest message only when its inputs move
+under it: <code>balances</code> when the justified checkpoint moves, <code>prune</code> when finality
+prunes the block index (the two usually land together, and one rebuild covers
+both), <code>unbuilt</code> once per process. <code>removal</code> follows a payload invalidation or the
+restart head repair, <code>rules</code> the gloas fork boundary. <code>coverage</code> means a block
+reached the index without <code>Store::insert_fork_choice_node</code>: <code>on_block</code> always
+inserts one, so outside tests and bootstrap a steady rate of it is worth a look
+(an API read racing a block import can cost one now and then). <code>underflow</code> is a
+bug: the cache repaired itself, and a warning in the log names the validator.</p>
 <p><strong>On a beacon follower, watch <code>lean_table_bytes{table="data_columns"}</code>.</strong> Every
 other table’s series either stays flat or is bounded by pruning; <code>data_columns</code>
 backs <code>Table::DataColumns</code>, the one table with no pruning rule (see
@@ -592,11 +673,23 @@ outstanding.</p>
 <p><strong>Read <code>lean_state_cache_lookups_total</code> per <code>method</code>, not summed.</strong>
 <code>cached_state</code> with <code>kind="block"</code> is gossip validation’s lookup of the voted
 or parent block’s state, made once per attestation and aggregate, so it runs far
-more often than the other two and a summed rate is mostly its own. A <code>get_state</code>
+more often than the others and a summed rate is mostly its own. A <code>get_state</code>
 or <code>has_state</code> miss means the state was not resident and came from the writer’s
-buffer or RocksDB. A <code>cached_state</code> miss with <code>kind="checkpoint"</code> means fork
+buffer or RocksDB; a <code>get_state_without_caching</code> miss the same, except that the
+state it rebuilt was not put in the cache. A <code>cached_state</code> miss with <code>kind="checkpoint"</code> means fork
 choice’s <code>checkpoint_state</code> rebuilt the state, running <code>process_slots</code> up to the
 epoch boundary when the checkpoint’s block precedes it.</p>
+<p><strong><code>lean_state_rebuilds_total{role="led"}</code> is the number of states actually
+read and decoded from storage.</strong> A beacon rebuild costs about a second of CPU
+and several hundred megabytes at its peak, so this is the series to watch for
+resident-memory spikes. <code>role="joined"</code> counts misses that found a rebuild of
+the same root already under way and took the state it read instead, so every
+join has the lead it waited on beside it. A lookup that finds no state for
+its root, or fails, counts under neither, and so does a lead that finds the
+state already cached by a rebuild that settled since its own miss, along with
+whoever waited on it. A burst of joins next to a single lead is the pattern a
+late block’s custody columns produce, each gossiped one that gossip queued
+checked on its own task against a parent state that has left the cache.</p>
 <h3 id="beacon-gossip-validation"><a class="header" href="#beacon-gossip-validation">Beacon Gossip Validation</a></h3>
 <p>Every beacon gossip message gets a verdict before gossipsub forwards it
 (<code>validate_messages()</code> is on for the beacon wire only), <code>beacon_aggregate_and_proof</code>
@@ -614,6 +707,9 @@ own section. These are ethlambda-specific, not part of the leanMetrics spec.</p>
 <tr><td><code>lean_beacon_gossip_validation_total</code></td><td>Counter</td><td>Verdicts, by topic kind, outcome and reason</td><td>On every verdict reported to gossipsub</td><td>kind, outcome=accept,queue,ignore,reject, reason</td><td></td></tr>
 <tr><td><code>lean_beacon_gossip_validation_seconds</code></td><td>Histogram</td><td>Time from a message’s arrival to its verdict</td><td>On every verdict reported to gossipsub</td><td>kind</td><td>0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8</td></tr>
 <tr><td><code>lean_beacon_gossip_verdict_expired_total</code></td><td>Counter</td><td>Verdicts that arrived after gossipsub evicted the message, so an Accept propagated nothing</td><td>When <code>report_message_validation_result</code> returns <code>false</code></td><td>kind</td><td></td></tr>
+<tr><td><code>lean_beacon_gossip_parked_votes_total</code></td><td>Counter</td><td>Subnet attestations and aggregates whose verdict waited for their block’s post-state, by what happened to them</td><td>When a vote is parked, refused by the full queue (or by the half of it votes for a block not stored yet may take), checked again, or past its deadline. <code>rechecked</code> and <code>expired</code> also count a vote checked again at once because its block was announced before its first verdict arrived, which is never <code>parked</code></td><td>kind, result=parked,full,rechecked,expired</td><td></td></tr>
+<tr><td><code>lean_beacon_gossip_evicted_state_rechecks_total</code></td><td>Counter</td><td>Aggregates for an imported block whose post-state had left the cache, checked again against that state read back from storage</td><td>Once per such aggregate. <code>unavailable</code> means no read was allowed (another root being read, the waiting room full, or the one-slot pace not passed) or none found it, and the aggregate’s votes are lost: it is neither parked nor retried</td><td>result=accepted,unavailable,refused</td><td></td></tr>
+<tr><td><code>lean_beacon_gossip_parked_votes</code></td><td>Gauge</td><td>Votes parked right now</td><td>On every park, release and sweep</td><td></td><td></td></tr>
 </tbody>
 </table>
 </div>
@@ -628,12 +724,29 @@ it; of the gloas topics only <code>execution_payload</code> answers it, for an e
 whose block is not known yet (<code>block_unknown</code>), has no post-state yet
 (<code>block_not_ready</code>), or has one that is not in the cache the checks read
 (<code>state_not_cached</code>, as when the block was imported moments ago; the actor
-verifies the signature itself, so the envelope is forwarded rather than dropped). The aggregate, attestation,
+verifies the signature itself, so the envelope is forwarded rather than dropped).
+<code>beacon_block</code> answers <code>queue</code> for an unknown parent (<code>parent_unknown</code>), a
+parent without a cached post-state (<code>parent_not_ready</code>), a slot past the parent
+state’s lookahead (<code>shuffling_unavailable</code>) and, from gloas, a block built on
+its parent’s FULL payload before the parent’s envelope is verified
+(<code>parent_payload_unverified</code>): the chain actor holds that block until the
+envelope verifies. When the execution client has found that parent’s payload
+invalid, nothing will verify it, and the block is ignored instead
+(<code>parent_payload_invalid</code>). The aggregate, attestation,
 <code>payload_attestation_message</code>, <code>execution_payload_bid</code> and <code>proposer_preferences</code>
-topics never answer <code>queue</code>, since the vote
-block’s post-state is either cached or it is not
-(<code>IgnoreReason::UnknownBlock</code>/<code>StateUnavailable</code>), with nothing to hold the
-message for. <strong><code>verdict_expired_total</code> should stay at
+topics never answer <code>queue</code>. An aggregate or a subnet attestation whose vote
+block is not stored yet, or has no cached post-state yet
+(<code>IgnoreReason::UnknownBlock</code>/<code>StateUnavailable</code>), is held anyway, though not
+as <code>queue</code>: its verdict is withheld while it waits for the block’s import, then
+its checks run again, on a permit pool of their own (<code>pool="recheck"</code>)
+(<code>lean_beacon_gossip_parked_votes_total</code>, and
+<code>crates/net/p2p/src/beacon/parked_votes.rs</code>). A vote whose block was imported
+but whose state has left the cache is checked once more at once and not held. A vote counted under those two
+reasons is one still waiting at its deadline, 2.5 s after it arrived, one the
+full queue refused, or one whose second check still found its block or state
+missing. Its time to verdict includes the wait, so
+<code>lean_beacon_gossip_validation_seconds</code> for these two kinds reads up to that
+deadline. <strong><code>verdict_expired_total</code> should stay at
 zero</strong>: a rising count means validation is too slow for gossipsub’s message
 cache.</p>
 <p>The two topics add reasons the others do not, all <code>reason</code> label values on
@@ -656,7 +769,13 @@ reject side. The builder market topics add, on the ignore side,
 <code>impossible_dependent_root</code>, and on the reject side <code>execution_payment_nonzero</code>,
 <code>block_hash_equals_parent</code>, <code>prev_randao</code>, <code>unknown_builder</code>,
 <code>not_payload_builder</code>, <code>inactive_builder</code> and <code>dependent_root_too_late</code>; a bid
-over its size cap is <code>malformed</code>.
+over its size cap is <code>malformed</code>.</p>
+<p>EIP-8560 adds <code>attester_slashings_disabled</code> on both sides: <code>outcome="ignore"</code>
+on <code>kind="attester_slashing"</code> for every slashing gossiped from the gossip clock
+disparity (500 ms) before <code>ATTESTER_SLASHINGS_DISABLED_EPOCH</code> on, and <code>outcome="reject"</code> on
+<code>kind="beacon_block"</code> for a block at or past that epoch that carries one (see
+<a href="./spec_deviations.html#eip-8560-attester-slashings-disabled">spec_deviations.md</a>).
+Neither is counted with <code>--disable-eip-8560</code>.
 The sync committee topics add <code>sync_committee_unavailable</code> (the head
 state’s committees cannot answer for the message’s period) on the ignore side
 and <code>subcommittee_index</code> (contribution only) on the reject side; they reuse
@@ -668,16 +787,92 @@ other topics: <code>unsupported_fork</code> is an ignore reason for a message of
 build has no gossip rules for, so an honest peer past the fork epoch is not
 scored as a bad decoder. Gloas blocks, data columns, aggregates and attestations
 are validated, so they carry their own verdict reasons instead.</p>
-<p>Three permit pools bound the blocking-thread half of validation:
+<p><code>beacon_block</code> has one ignore reason of its own, <code>signature_unverified</code>: a
+block whose parent has no post-state yet, and whose proposer signature no
+cached state could check (no head state cached, or a proposer newer than the
+head state). It is dropped rather than queued, so it never reaches the chain
+actor. <code>data_column_sidecar</code> answers it too, for a fulu sidecar in the same
+place (no head or finalized checkpoint state cached, or a proposer newer than
+that state), which is ignored rather than parked. A resumed node caches its head state at startup, so a restart alone
+does not produce it.</p>
+<p>Four permit pools bound the blocking-thread half of validation:
 <code>gossip_validation_permits</code> for blocks, columns and envelopes,
-<code>attestation_validation_permits</code> for aggregates, subnet attestations and
-payload votes, and <code>builder_validation_permits</code> for bids and proposer
-preferences. They are deliberately separate: a mainnet slot’s worth of aggregates and backbone
+<code>attestation_validation_permits</code> for aggregates, subnet attestations, payload
+votes and the operation topics other than attester slashings,
+<code>attester_slashing_validation_permits</code> (two permits) for attester slashings,
+and <code>builder_validation_permits</code> for bids and proposer preferences. They are
+deliberately separate: a mainnet slot’s worth of aggregates and backbone
 attestations arrives every slot, not only during a range sync, and sharing one
 pool would let that burst answer <code>Ignore(Overloaded)</code> for a block or a column
-instead. Neither pool has a metric of its own yet; a permit exhausted on
-either shows up as <code>outcome="ignore",reason="overloaded"</code> on
-<code>lean_beacon_gossip_validation_total</code>, for the topics that draw from it.</p>
+instead. An attester slashing can name two full sets of signers, each of whose
+keys is validated the first time it is seen, so a burst of them gets a small
+pool of its own rather than the attestation pool’s permits.
+<code>sync_validation_permits</code> (sync committee messages and contributions) is a
+fifth, and <code>column_check_permits</code> bounds the checks on fetched columns and
+envelopes, which await a permit instead of failing. A permit exhausted on a
+gossip pool shows up as <code>outcome="ignore",reason="overloaded"</code> on
+<code>lean_beacon_gossip_validation_total</code> and, per pool, on
+<code>lean_beacon_validation_permit_exhausted_total</code> below.</p>
+<h4 id="validation-contention"><a class="header" href="#validation-contention">Validation contention</a></h4>
+<p>These answer whether validation competes with block import and epoch precompute
+for CPU. They only measure: no pool size, schedule or verdict depends on them.
+ethlambda-specific, not part of the leanMetrics spec.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th><th>Buckets</th></tr>
+</thead>
+<tbody>
+<tr><td><code>lean_beacon_validation_permits_in_use</code></td><td>Gauge</td><td>Permits held per pool: blocking tasks queued or running</td><td>A permit is acquired / released</td><td>pool=gossip,attestation,attester_slashing,builder,sync,column_check,recheck</td><td></td></tr>
+<tr><td><code>lean_beacon_validation_permit_exhausted_total</code></td><td>Counter</td><td>Objects reported <code>Ignore(Overloaded)</code> because their pool had no free permit</td><td>On each failed <code>try_acquire</code></td><td>pool=gossip,attestation,attester_slashing,builder,sync</td><td></td></tr>
+<tr><td><code>lean_beacon_validation_queue_seconds</code></td><td>Histogram</td><td>Time from <code>spawn_blocking</code> being called to the closure starting (tokio blocking-pool queueing)</td><td>When the closure starts</td><td>kind</td><td>0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4</td></tr>
+<tr><td><code>lean_beacon_validation_run_seconds</code></td><td>Histogram</td><td>Run time of the closure itself. A batch of up to 64 parked votes checked again is one closure, timed under <code>beacon_attestation_recheck</code> or <code>beacon_aggregate_and_proof_recheck</code></td><td>When the closure ends (panic included)</td><td>kind</td><td>same as above</td></tr>
+<tr><td><code>lean_beacon_column_check_permit_wait_seconds</code></td><td>Histogram</td><td>Time a block’s fetched or replayed columns (their prechecks, or a further KZG sub-batch) or a fetched envelope waited for a <code>column_check</code> permit</td><td>When the permit is granted</td><td>kind=column_check,envelope_check</td><td>same as above</td></tr>
+<tr><td><code>lean_beacon_epoch_precompute_running</code></td><td>Gauge</td><td>1 while an epoch precompute worker runs its advance</td><td>Worker start / end</td><td></td><td></td></tr>
+</tbody>
+</table>
+</div>
+<p><code>kind</code> on the queue and run histograms is the gossip topic kind above for gossip
+validation. <code>column_check</code> and <code>envelope_check</code> are the tasks of
+<code>check_and_forward</code> (fetched and replayed columns) and of the envelope checks:
+their queue delay is measured from <code>spawn_blocking</code>, after the permit wait, which
+has its own histogram, so the two add up. <code>column_check</code> covers both stages of a
+block’s columns (see <a href="beacon_wire.html#data-column-sidecars">Data column sidecars</a>):
+its prechecks, which wait for the group’s permit, and each KZG sub-batch. The
+first sub-batch runs on the permit the prechecks held, so it has no permit wait of
+its own; each further one waits for its own. The run histogram therefore mixes
+the two stages, and the prechecks’ share of a permit hold is not measured on its
+own. The in-use gauge counts a task from its
+permit being taken, so one waiting in the blocking pool counts too; it is a count
+of admitted work, not of busy threads. A block’s columns hold one permit from
+their prechecks through their first sub-batch, so between the two the gauge counts
+a permit no thread is using. Only
+<code>lean_beacon_validation_queue_seconds</code> isolates time spent waiting for a thread.</p>
+<p><code>lean_beacon_epoch_precompute_running</code> is set when the worker’s closure starts
+and cleared when it ends, so the interval matches
+<code>lean_beacon_epoch_precompute_seconds</code> (which gives a duration, not an overlap
+with other series). At most one worker runs at a time.</p>
+<p>Block import needs no new series: <code>lean_block_import_phase_seconds{phase="queue"}</code>
+is already the wait in the chain actor’s mailbox before the import starts (see
+Block Import Timing).</p>
+<p><strong>Does validation compete with import?</strong> Plot these on one panel:</p>
+<pre><code class="language-promql"># Validation work admitted, waiting for a thread, and refused
+sum(lean_beacon_validation_permits_in_use)
+histogram_quantile(0.99, sum by (le) (rate(lean_beacon_validation_queue_seconds_bucket[5m])))
+sum by (pool) (rate(lean_beacon_validation_permit_exhausted_total[5m]))
+
+# Against import's state transition
+histogram_quantile(0.99, sum by (le) (rate(lean_block_import_phase_seconds_bucket{phase="cl"}[5m])))
+
+# Precompute overlap: fraction of the window a worker ran
+avg_over_time(lean_beacon_epoch_precompute_running[5m])
+</code></pre>
+<p>Reading it: if STF p99 rises in the windows where queue-delay p99 or in-use
+rises, the two share threads (the tokio blocking pool, or cores). If queue delay
+stays near zero and STF p99 still moves, suspect cores instead: validation’s CPU
+share is roughly <code>sum(rate(lean_beacon_validation_run_seconds_sum[5m]))</code>, in
+cores. To see whether precompute hurts import, compare STF p99 in windows where
+<code>lean_beacon_epoch_precompute_running</code> is 1 against windows where it is 0.</p>
 <h3 id="beacon-peer-scoring"><a class="header" href="#beacon-peer-scoring">Beacon Peer Scoring</a></h3>
 <p>Gossipsub peer scoring runs on the beacon wire only; see
 <a href="./beacon_wire.html#peer-scoring">beacon_wire.md</a> for the parameters and the
@@ -691,6 +886,7 @@ spec.</p>
 <tbody>
 <tr><td><code>lean_gossipsub_peers_by_score</code></td><td>Gauge</td><td>Gossipsub peers by score band</td><td>Every 10 s, in the swarm task</td><td>band=non_negative,negative,below_gossip,below_publish,below_graylist</td><td></td></tr>
 <tr><td><code>lean_gossipsub_score_disconnects_total</code></td><td>Counter</td><td>Peers disconnected for a gossipsub score below the graylist (-16000)</td><td>When the 10 s check disconnects one</td><td></td><td></td></tr>
+<tr><td><code>lean_gossipsub_slow_peer_disconnects_total</code></td><td>Counter</td><td>Peers disconnected for failing to take gossipsub messages in every 10 s check for a minute (a dead gossipsub stream pins its send queue in memory). A report counts only above <code>SLOW_PEER_REPORT_THRESHOLD</code> failures, and one check disconnects at most <code>MAX_SLOW_PEER_DISCONNECTS_PER_CHECK</code> peers</td><td>When the 10 s check disconnects one</td><td></td><td></td></tr>
 <tr><td><code>lean_gossipsub_mesh_delivery_scoring</code></td><td>Gauge</td><td>1 while mesh message deliveries (P3) are scored, 0 while the head lags the wall clock or is warming up after catching up</td><td>Every slot, on the scoring refresh</td><td></td><td></td></tr>
 </tbody>
 </table>
@@ -714,6 +910,11 @@ ethlambda-specific, not part of the leanMetrics spec.</p>
 </thead>
 <tbody>
 <tr><td><code>lean_beacon_publish_data_columns_seconds</code></td><td>Histogram</td><td>Time to compute and verify a published block’s cells and build its data column sidecars</td><td>On every published block that carries blobs and whose cells verify</td><td></td><td>0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5</td></tr>
+<tr><td><code>lean_beacon_builder_request_seconds</code></td><td>Histogram</td><td>Time a builder API call took</td><td>On every <code>getHeader</code>, <code>registerValidator</code>, <code>submitBlindedBlockV2</code> and <code>status</code> call to the configured builder</td><td>call=get_header,register_validators,submit_blinded_block,status<br>outcome=ok,no_bid,timeout,unreachable,bad_request,unexpected_status,unexpected_success,redirected,invalid_response,unsupported_fork,encode</td><td>0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 2, 5, 10</td></tr>
+<tr><td><code>lean_beacon_builder_registrations_total</code></td><td>Counter</td><td>Validator registrations received, by what became of them (<code>duplicate</code>: superseded by a newer registration of the same validator in the request)</td><td>On every <code>register_validator</code> request</td><td>outcome=forwarded,failed,dropped,duplicate</td><td></td></tr>
+<tr><td><code>lean_beacon_builder_bid_rejections_total</code></td><td>Counter</td><td>Builder bids refused before selection, by reason</td><td>On every bid that fails validation or the state transition</td><td>reason=parent_hash,prev_randao,timestamp,block_number,withdrawals,too_many_blobs,blob_gas,gas_limit,signature,state_transition</td><td></td></tr>
+<tr><td><code>lean_beacon_builder_payload_source_total</code></td><td>Counter</td><td>Blocks produced with a builder configured, by where the payload came from</td><td>On every produced block when <code>--builder</code> is set</td><td>source=local,builder</td><td></td></tr>
+<tr><td><code>lean_beacon_builder_fallback_total</code></td><td>Counter</td><td>Proposals the circuit breaker kept from the builder, by reason</td><td>On every proposal by a registered proposer that the breaker trips for</td><td>reason=syncing,optimistic_head,no_finality,consecutive_skips,skips_per_epoch</td><td></td></tr>
 </tbody>
 </table>
 </div>
@@ -738,6 +939,7 @@ leanMetrics spec.</p>
 </thead>
 <tbody>
 <tr><td><code>lean_beacon_committee_cache_lookups_total</code></td><td>Counter</td><td>Committee lookups, by whether the cache served them</td><td>On every <code>CommitteeCacheExt::committees</code> call: the state transition’s, fork choice’s and p2p’s gossip validation’s attestation processing</td><td>result=hit,miss,unkeyable</td></tr>
+<tr><td><code>lean_beacon_signature_batch_disagreements_total</code></td><td>Counter</td><td>Signature batches that failed although the set the search for the failing one narrowed to verifies on its own: a bug in the batch check. The block is rejected anyway, so any non-zero value means valid blocks may be refused</td><td>When a block’s deferred signature batch fails and the set its bisection lands on passes alone</td><td></td></tr>
 </tbody>
 </table>
 </div>
@@ -761,7 +963,8 @@ not part of the leanMetrics spec.</p>
 <tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th></tr>
 </thead>
 <tbody>
-<tr><td><code>lean_beacon_total_active_balance_lookups_total</code></td><td>Counter</td><td>Total active balance lookups, by whether the cache served them</td><td>On every <code>ActiveBalanceCacheExt::total_active_balance</code> call: block processing’s attestations and sync aggregate</td><td>result=hit,miss,unkeyable</td></tr>
+<tr><td><code>lean_beacon_total_active_balance_lookups_total</code></td><td>Counter</td><td>Total active balance lookups, by whether the cache served them</td><td>On every <code>ActiveBalanceCacheExt::total_active_balance</code> call: block processing’s attestations, sync aggregate and exit/consolidation churn</td><td>result=hit,miss,unkeyable</td></tr>
+<tr><td><code>lean_beacon_pubkey_index_lookups_total</code></td><td>Counter</td><td>Pubkey to validator-index lookups in block processing, by whether the pubkey index cache served them</td><td>Per sync committee seat, and per pubkey of a withdrawal or consolidation request; <code>fallback</code> is a registry search (also counted when the pubkey is not registered)</td><td>result=hit,fallback</td></tr>
 </tbody>
 </table>
 </div>
@@ -802,8 +1005,9 @@ leanMetrics spec.</p>
 <tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th><th>Buckets</th></tr>
 </thead>
 <tbody>
-<tr><td><code>lean_beacon_epoch_precompute_lookups_total</code></td><td>Counter</td><td>Epoch-crossing imports, by whether a precomputed boundary state was cached</td><td>On each import whose parent is before the block’s epoch start and whose block is at or after it</td><td>result=hit,miss</td><td></td></tr>
-<tr><td><code>lean_beacon_epoch_precompute_seconds</code></td><td>Histogram</td><td>Worker time to advance, flush and hash one state</td><td>When a precompute worker finishes</td><td></td><td>0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8</td></tr>
+<tr><td><code>lean_beacon_epoch_precompute_lookups_total</code></td><td>Counter</td><td>Epoch-crossing block transitions, by whether a precomputed boundary state was cached</td><td>On each state transition of a block whose parent is before the block’s epoch start and whose block is at or after it. Usually once per import; twice when the import runs the transition again (a speculation computed during the <code>engine_newPayload</code> round trip and then discarded for an <code>INVALIDATED</code> verdict, or re-checked in a debug build), and once for a block held after its speculation ran</td><td>result=hit,miss</td><td></td></tr>
+<tr><td><code>lean_beacon_epoch_precompute_seconds</code></td><td>Histogram</td><td>Worker time to advance, flush and hash one state, or to wait for the advancement of the same state it joined (a Beacon API request’s or a gossip check’s, through the store’s checkpoint single flight) and then hash it</td><td>When a precompute worker finishes</td><td></td><td>0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8</td></tr>
+<tr><td><code>lean_beacon_committee_key_sums_warm_seconds</code></td><td>Histogram</td><td>Worker time to sum one epoch’s committee keys, off the import path: the sums alone, not the committees they are built from</td><td>When a warm-up that built sums finishes; a warm-up that finds them resident records nothing</td><td></td><td>0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 16</td></tr>
 <tr><td><code>lean_beacon_epoch_precompute_started_total</code></td><td>Counter</td><td>Workers started, by trigger</td><td>When a worker is spawned</td><td>trigger=head,timer</td><td></td></tr>
 </tbody>
 </table>
@@ -813,11 +1017,60 @@ epoch-crossing import should hit. Misses mean the worker had not finished (the
 block raced it, see <code>lean_beacon_epoch_precompute_seconds</code> against the slot
 duration), the node was syncing, or the entry was evicted from the state cache.
 A <code>timer</code> start with no matching <code>head</code> start means the last slot was skipped.</p>
+<h3 id="beacon-state-transition-phases"><a class="header" href="#beacon-state-transition-phases">Beacon State Transition Phases</a></h3>
+<p>Where the time of one beacon state transition goes. <code>lean_block_import_phase_seconds{phase="cl"}</code>
+says how long an import’s transition took; this says which step.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th><th>Buckets</th></tr>
+</thead>
+<tbody>
+<tr><td><code>lean_beacon_stf_phase_seconds</code></td><td>Histogram</td><td>Time one step of the beacon state transition took</td><td>Once per step per transition, when the step finishes (a step that did not run writes nothing)</td><td>context=import,other; phase (see below)</td><td>0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4</td></tr>
+</tbody>
+</table>
+</div>
+<p><code>phase</code> is one of <code>BEACON_STF_PHASES</code> (<code>crates/blockchain/state_transition/src/metrics.rs</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Phase</th><th>Covers</th></tr>
+</thead>
+<tbody>
+<tr><td><code>process_slots</code></td><td>Advancing the state to the block’s slot, <strong>excluding</strong> epoch work: per-slot root bookkeeping, fork upgrades, the closing flush</td></tr>
+<tr><td><code>process_epoch</code></td><td>The epoch transition, once per boundary crossed (a long skip observes it several times)</td></tr>
+<tr><td><code>block_signature</code></td><td>The proposer’s signature over the block, when the caller asked for result validation</td></tr>
+<tr><td><code>block_header</code></td><td>The header check, including the hash of the block body it commits to</td></tr>
+<tr><td><code>randao</code></td><td>The mix update and the building of the reveal’s signature set; the reveal (and, on gloas, the bid pending before it) is verified in <code>batch_signatures</code></td></tr>
+<tr><td><code>eth1_data</code></td><td>The eth1 vote</td></tr>
+<tr><td><code>execution_payload</code></td><td>Withdrawals and the execution payload; gloas: the parent payload, then the withdrawals and the bid, two observations per block</td></tr>
+<tr><td><code>proposer_slashings</code>, <code>attester_slashings</code>, <code>attestations</code>, <code>deposits</code>, <code>voluntary_exits</code>, <code>bls_to_execution_changes</code>, <code>payload_attestations</code></td><td>One observation per block for the whole list, absent when the list is empty; the fork must have the list. Through fulu, <code>attestations</code> includes the one proposer lookup the whole list shares</td></tr>
+<tr><td><code>execution_requests</code></td><td>Electra and fulu’s requests of the execution layer</td></tr>
+<tr><td><code>sync_aggregate</code></td><td>The sync aggregate, altair onward</td></tr>
+<tr><td><code>batch_signatures</code></td><td>The random-weight check of every signature the block’s steps deferred (RANDAO reveal, attestations, slashings, exits, BLS changes, sync aggregate). The steps’ own phases cover building those signature sets, not verifying them. Observed once per check, so a block can observe it more than once: the reveal’s check also verifies whatever is still pending (gloas: the bid), and a slashing, exit or BLS change verifies before it writes. A check that runs inside another phase is taken out of that phase, so the phases do not double count</td></tr>
+<tr><td><code>state_root</code></td><td>The post-state flush and <code>hash_tree_root</code> that checks <code>block.state_root</code>; only observed when the caller validates the result</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong><code>context</code> keeps background work out of an import’s numbers.</strong> The epoch
+precompute worker runs <code>process_epoch</code> on its own thread while an import runs,
+so one series would charge the worker’s seconds to whichever import was in
+flight. <code>context="import"</code> is written only by the import path
+(<code>fork_choice::on_block</code>’s transition, including the speculative one an import
+runs while <code>engine_newPayload</code> is in flight; a build with debug assertions also
+observes the second transition that checks a used speculation); every other
+caller (the precompute worker, checkpoint-state advances, block production,
+gossip validation) writes <code>context="other"</code>. A dashboard that wants an
+import’s cost reads <code>context="import"</code>; one that wants the precompute worker’s
+reads <code>other</code>, which also holds the other callers, so
+<code>lean_beacon_epoch_precompute_seconds</code> is the cleaner series for the worker
+alone.</p>
 <h3 id="beacon-pubkey-cache"><a class="header" href="#beacon-pubkey-cache">Beacon Pubkey Cache</a></h3>
 <p>Every BLS signature check <code>ethlambda beacon</code> runs (block import, fork choice,
 gossip validation) resolves its signers’ compressed public keys to validated
-curve points through one process-wide cache, keyed by the compressed bytes. See
-<code>PubkeyCache</code> in <code>crates/blockchain/state_transition/src/beacon/bls.rs</code>. This is
+curve points through one process-wide cache: an index table for keys read from
+the registry by validator index, and a map keyed by the compressed bytes for
+every other key. See <code>PubkeyCache</code> in <code>crates/common/crypto/src/bls.rs</code>. This is
 ethlambda-specific, not part of the leanMetrics spec.</p>
 <div class="table-wrapper">
 <table>
@@ -826,7 +1079,8 @@ ethlambda-specific, not part of the leanMetrics spec.</p>
 </thead>
 <tbody>
 <tr><td><code>lean_beacon_pubkey_cache_lookups_total</code></td><td>Counter</td><td>Public keys resolved for a signature check, by whether the cache already held them</td><td>Once per signature check, counting every signer</td><td>result=hit,miss</td></tr>
-<tr><td><code>lean_beacon_pubkey_cache_entries</code></td><td>Gauge</td><td>Validated public keys the cache holds</td><td>On each key added; the cache never removes one</td><td></td></tr>
+<tr><td><code>lean_beacon_pubkey_cache_entries</code></td><td>Gauge</td><td>Validated public keys the cache holds, by structure: <code>table</code> for keys looked up by validator index, <code>map</code> for keys looked up by bytes. A key reached both ways is counted in both. It was one unlabeled series before the label existed; a dashboard or alert reading it needs <code>sum(lean_beacon_pubkey_cache_entries)</code> now</td><td>On each key added; the cache never removes one</td><td>structure=map,table</td></tr>
+<tr><td><code>lean_beacon_pubkey_cache_index_chunks</code></td><td>Gauge</td><td>Chunks of the index table allocated. The table’s memory follows this rather than its entry count, since a chunk is allocated in full on its first key</td><td>On each chunk allocated; chunks are never freed</td><td></td></tr>
 </tbody>
 </table>
 </div>
@@ -834,8 +1088,10 @@ ethlambda-specific, not part of the leanMetrics spec.</p>
 active validator has signed something the node checked. A steady miss rate
 after that means keys the cache is refusing to hold: either the entry bound is
 reached (the gauge stops rising), or the keys are invalid, which are never
-cached and pay the full check every time. <code>entries</code> is also the cache’s memory
-footprint, roughly a decompressed point plus its compressed key per entry.</p>
+cached and pay the full check every time. <code>entries{structure="map"}</code> is the
+map’s memory footprint, roughly a decompressed point plus its compressed key per
+entry. The table’s is <code>index_chunks</code> times a chunk’s size, since a chunk is
+allocated whole and a registry’s exited validators leave slots in it empty.</p>
 <h3 id="data-column-sidecars-fulu-das"><a class="header" href="#data-column-sidecars-fulu-das">Data Column Sidecars (Fulu DAS)</a></h3>
 <p><code>ethlambda beacon</code> is a fulu data-availability-sampling custodian: it derives
 a slice of the column matrix from its own discv5 node id (see
@@ -850,45 +1106,76 @@ spec.</p>
 <tr><th>Name</th><th>Type</th><th>Usage</th><th>Sample collection event</th><th>Labels</th><th>Buckets</th></tr>
 </thead>
 <tbody>
-<tr><td><code>lean_data_columns_stored_total</code></td><td>Counter</td><td>Data column sidecars verified and written to <code>Table::DataColumns</code></td><td>On the chain actor storing a sidecar the p2p layer verified</td><td></td><td></td></tr>
-<tr><td><code>lean_data_columns_rejected_total</code></td><td>Counter</td><td>Sidecars the p2p layer’s chain checks dropped, by reason</td><td>On each drop in <code>beacon::column_checks</code>, except an already stored sidecar</td><td>reason=malformed,future_slot,finalized,not_after_parent,unknown_proposer,bad_signature,wrong_proposer,finalized_not_ancestor,parent_not_ready,inclusion_proof,kzg,internal</td><td></td></tr>
-<tr><td><code>lean_data_column_kzg_verify_seconds</code></td><td>Histogram</td><td>Time spent batch-verifying one sidecar’s cells against its own commitments</td><td>On each KZG batch verification, in gossip validation or the chain checks</td><td></td><td>0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0</td></tr>
-<tr><td><code>lean_data_column_fetch_failures_total</code></td><td>Counter</td><td><code>DataColumnsByRoot</code> lookups this node gave up on, by reason</td><td>On lookup abandonment</td><td>reason=no_peers,max_retries</td><td></td></tr>
+<tr><td><code>lean_data_columns_stored_total</code></td><td>Counter</td><td>Data column sidecars verified and written to <code>Table::DataColumns</code></td><td>On the chain actor storing sidecars the p2p layer verified, by the number written in one batch</td><td></td><td></td></tr>
+<tr><td><code>lean_data_columns_rejected_total</code></td><td>Counter</td><td>Sidecars the p2p layer’s chain checks dropped, by reason</td><td>On each drop in <code>beacon::column_checks</code>, except an already stored sidecar</td><td>reason=already_seen,malformed,future_slot,finalized,not_after_parent,unknown_proposer,bad_signature,wrong_proposer,finalized_not_ancestor,parent_not_ready,inclusion_proof,kzg,internal</td><td></td></tr>
+<tr><td><code>lean_data_column_kzg_verify_seconds</code></td><td>Histogram</td><td>Time spent in one KZG cell-proof batch verification: one sidecar’s cells in gossip validation, one sub-batch of at most 16 of one block’s sidecars in the chain checks, which for every sub-batch after a block’s first is how long it holds its <code>column_check_permits</code> permit (see <a href="beacon_wire.html#data-column-sidecars">Data column sidecars</a>), plus one observation per sidecar if that batch fails and each is re-verified alone</td><td>On each KZG batch verification, in gossip validation or the chain checks</td><td></td><td>0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0</td></tr>
+<tr><td><code>lean_data_column_fetch_failures_total</code></td><td>Counter</td><td><code>DataColumnsByRoot</code> lookups this node gave up on, by reason</td><td>On lookup abandonment</td><td>reason=no_peers,max_retries,peers_exhausted,no_custodian</td><td></td></tr>
 <tr><td><code>lean_blocks_held_for_columns</code></td><td>Gauge</td><td>Blocks held out of fork choice pending their custody columns</td><td>On every hold, release, and finality eviction of the held-block set</td><td></td><td></td></tr>
+<tr><td><code>lean_beacon_blocks_refused_before_waiting_total</code></td><td>Counter</td><td>Blocks the chain actor refused instead of parking them for their parent or holding them for their columns, by the precheck rule they broke</td><td>On each refusal in <code>precheck_before_waiting</code>, whatever path delivered the block. A block waiting for its parent is checked against the head’s state for its signature only, and one whose proposer that state does not hold is parked, not counted</td><td>reason=not_after_parent,wrong_proposer,unknown_proposer,bad_signature, wait=parent,columns (<code>wait=parent</code> only ever has <code>reason=bad_signature</code>)</td><td></td></tr>
+<tr><td><code>lean_beacon_blocks_refused_before_transition_total</code></td><td>Counter</td><td>Blocks with a parent state that the chain actor refused before running their state transition, by the rule they broke</td><td>In <code>refuse_before_transition</code>, before the transition: <code>children_not_after_it</code> when a block this node fetched by root for pending children (<code>BlockSource::ByRoot</code>) finds every one of them at or below its own slot (a gossiped or range-synced block is never refused for its children); <code>parent_evicted</code> when an execution verdict took the parent out of fork choice; <code>parent_state_missing</code> or <code>parent_state_read_failed</code> when the parent’s post-state, stored a moment before, does not read back; the precheck rules when the block is more than one slot past its parent, judged against the parent’s state (a transition that crosses one slot or none is not prechecked)</td><td>reason=children_not_after_it,parent_evicted,parent_state_missing,parent_state_read_failed,not_after_parent,wrong_proposer,unknown_proposer,bad_signature</td><td></td></tr>
 <tr><td><code>lean_sidecars_awaiting_parent</code></td><td>Gauge</td><td>Sidecars parked until their block’s parent has a post-state</td><td>On every park, replay, and finality eviction of the parked set</td><td></td><td></td></tr>
 <tr><td><code>lean_envelopes_awaiting_block</code></td><td>Gauge</td><td>Gloas execution payload envelopes held until their block is imported</td><td>On every hold, release, and finality eviction of the held envelopes</td><td></td><td></td></tr>
 <tr><td><code>lean_envelopes_awaiting_columns</code></td><td>Gauge</td><td>Gloas execution payload envelopes held until every sampled column is stored</td><td>On every hold, release, and finality eviction of the held envelopes</td><td></td><td></td></tr>
 <tr><td><code>lean_blocks_awaiting_parent_payload</code></td><td>Gauge</td><td>Gloas blocks held until their FULL parent’s payload envelope is verified</td><td>On every hold, release, and finality eviction of the held blocks</td><td></td><td></td></tr>
+<tr><td><code>lean_engine_get_blobs_total</code></td><td>Counter</td><td><code>engine_getBlobsV2</code> attempts for held fulu blocks, by outcome</td><td>On each answer of the one attempt made at a block’s first hold</td><td>outcome=hit,miss,error</td><td></td></tr>
+<tr><td><code>lean_engine_get_blobs_skipped_total</code></td><td>Counter</td><td>Held fulu blocks not asked about because the ask budget was spent</td><td>On a hold that would otherwise ask, before its precheck</td><td>reason=slot_budget,in_flight</td><td></td></tr>
+<tr><td><code>lean_engine_get_blobs_duration_seconds</code></td><td>Histogram</td><td>Time for one <code>engine_getBlobsV2</code> round trip</td><td>On each attempt, whatever its outcome</td><td></td><td>0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0</td></tr>
+<tr><td><code>lean_engine_blobs_to_columns_seconds</code></td><td>Histogram</td><td>Time to build custody data column sidecars from execution-client blobs</td><td>On each build that reaches the cell computation, off the actor thread</td><td></td><td>0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0</td></tr>
+<tr><td><code>lean_engine_blob_columns_refused_total</code></td><td>Counter</td><td>Data columns built from execution-client blobs that the chain checks refused, so neither published nor stored</td><td>On each built column refused, once; a column another route stored meanwhile is not counted</td><td>reason=kzg,wrong_proposer,inclusion_proof,… (the refusing rule’s label)</td><td></td></tr>
+<tr><td><code>lean_data_columns_from_execution_layer_total</code></td><td>Counter</td><td>Data column sidecars built from the execution client’s blobs, by what p2p did with them</td><td>On each hand-over, once per result, incremented by the column count</td><td>result=published,no_digest,already_seen,not_custody</td><td></td></tr>
+<tr><td><code>lean_data_column_reconstructions_total</code></td><td>Counter</td><td>A supernode’s data column reconstructions, per block, by outcome</td><td>On scheduling or turning one away, and once per run with how it ended (<code>read_failed</code>, <code>task_failed</code>, <code>check_failed</code> and <code>lost</code> are retried, up to three tries per block, as is a <code>reconstructed</code> run whose chain checks could not judge some column)</td><td>outcome=scheduled,complete,reconstructed,refused,failed,finalized,busy,read_failed,task_failed,check_failed,lost</td><td></td></tr>
+<tr><td><code>lean_data_columns_reconstructed_total</code></td><td>Counter</td><td>Data column sidecars rebuilt by reconstruction that passed the chain checks and were handed over</td><td>On each reconstruction that rebuilt something, by the column count</td><td></td><td></td></tr>
+<tr><td><code>lean_data_column_reconstruction_seconds</code></td><td>Histogram</td><td>Time to read a block’s stored columns, rebuild the missing ones and check them</td><td>On each reconstruction that ran</td><td></td><td>0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8</td></tr>
+<tr><td><code>lean_reconstructed_columns_refused_total</code></td><td>Counter</td><td>Rebuilt data columns the chain checks refused, so neither published nor stored</td><td>On each rebuilt column refused; one stored meanwhile is not counted</td><td>reason=kzg,… (the refusing rule’s label)</td><td></td></tr>
+<tr><td><code>lean_data_columns_from_reconstruction_total</code></td><td>Counter</td><td>Rebuilt data column sidecars of a block above the finalized checkpoint, by what p2p did with them</td><td>On each hand-over, once per result, incremented by the column count</td><td>result=published,no_digest,already_seen,not_custody</td><td></td></tr>
 </tbody>
 </table>
 </div>
+<p><code>lean_engine_get_blobs_total</code> and its siblings cover the execution-client path
+(<code>docs/beacon_engine.md</code>, “Blobs from the execution client”). A high <code>miss</code>
+share means the execution client’s blob pool lacks the blobs, which is normal
+for a syncing execution client; <code>already_seen</code> in
+<code>lean_data_columns_from_execution_layer_total</code> counts columns gossip delivered
+first.</p>
 <p><code>lean_data_columns_rejected_total</code> counts the chain checks, which run in the
-p2p layer on every sidecar gossip did not accept: every fetched sidecar, a
-gossiped one reported <code>Queue</code> or <code>Ignore(Overloaded)</code>, and a parked one sent
-back once its parent imported. A gossiped sidecar is judged first by the
+p2p layer on every sidecar gossip did not settle: every fetched sidecar, a
+gossiped one reported <code>Queue</code>, and a parked one sent back once its parent
+imported. Its <code>overloaded</code> also counts a queued gossip sidecar dropped before
+them, with every place gossip has in their queue taken. A gossiped sidecar is judged first by the
 gossip rules and counted in
 <code>lean_beacon_gossip_validation_total{kind="data_column_sidecar"}</code>; the reasons
-here are that counter’s reason labels. The chain actor stores what reaches it
-without checking it again.</p>
+here are that counter’s reason labels, except <code>already_seen</code>, which here
+counts a sidecar repeating a block and column index already in the same call
+(one peer’s answer, say), dropped without being judged. <code>internal</code> also counts
+the sidecars a panic inside the checks cost, which are dropped (each one
+whose own checks panicked, or a whole group or KZG sub-batch whose task did),
+and the sidecars dropped because their parent’s stored state did not read back.
+The chain actor stores what reaches it without checking it again.</p>
 <p><strong>Watch <code>lean_blocks_held_for_columns</code>.</strong> It is the first symptom of a stalled
 availability gate, and a healthy node returns it to zero within a slot or two
 of a hold: fetch or gossip should complete well inside the retry ladder
 <code>lean_data_column_fetch_failures_total</code> counts down. A gauge that sits above
 zero for several slots means either the fetch is failing — check whether
-<code>lean_data_column_fetch_failures_total</code>’s <code>no_peers</code> or <code>max_retries</code> reason
-is climbing — or no reachable peer actually serves the missing columns; short
-of that, only finality passing the held block’s slot clears it, which can be
-minutes away.</p>
+<code>lean_data_column_fetch_failures_total</code>’s <code>no_peers</code>, <code>max_retries</code> or
+<code>peers_exhausted</code> reason is climbing (the last: every connected peer failed a
+request or sent an invalid sidecar in one lookup) — or no reachable peer
+actually serves the missing columns, which
+the <code>no_custodian</code> reason counts: a lookup that ends without finding anyone
+connected holding the missing columns, because none is known to custody them
+or every peer asked after the block’s slot answered without them.
+Short of that, only finality passing the held block’s slot clears it, which
+can be minutes away.</p>
 <p><strong>Read <code>lean_sidecars_awaiting_parent</code> beside it.</strong> A sidecar whose block’s
 parent has no post-state yet is parked rather than dropped, and a held block is
 precisely a block with no post-state, so the two gauges rise together while the
 gate waits: held blocks on one, their children’s columns on the other. Both
 returning to zero is a recovered hold. <code>lean_sidecars_awaiting_parent</code> climbing
 without coming back down while <code>lean_blocks_held_for_columns</code> stays above zero
-is the signature of a gate that is not recovering. The parked queue is
-uncapped, so that gauge is also the only warning that a peer is parking
-sidecars under parents it never means to supply: each one holds a
-<code>Table::PendingDataColumns</code> row until finality passes its slot.</p>
+is the signature of a gate that is not recovering. The parked queue has no
+count cap (a slot keeps sidecars for at most four block roots), so that gauge is
+also the warning that a peer is parking sidecars under parents it never means
+to supply: each one holds a <code>Table::PendingDataColumns</code> row until finality
+passes its slot.</p>
 <h3 id="beacon-aggregate-attestations"><a class="header" href="#beacon-aggregate-attestations">Beacon Aggregate Attestations</a></h3>
 <p><code>ethlambda beacon</code> applies <code>beacon_aggregate_and_proof</code> to fork choice, which is
 how it sees votes for the current head rather than only the votes a block body
@@ -981,34 +1268,58 @@ and absent is not the same as zero.</p>
 <tr><th>Metric</th><th>Type</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>ethlambda_validator_validators_loaded</code></td><td>Gauge</td><td>Validator keys loaded from the keystores</td></tr>
+<tr><td><code>ethlambda_validator_validators_loaded</code></td><td>Gauge</td><td>Validator keys this client holds, local and remote, the count <code>/health</code> reports as <code>validators.loaded</code>. Set at startup and again on every scrape, so keys imported or deleted through the keymanager API show up</td></tr>
 <tr><td><code>ethlambda_validator_validators_resolved</code></td><td>Gauge</td><td>Loaded keys that have an index on chain, out of <code>validators_loaded</code>. A persistent gap means validators are deposited but not yet activated</td></tr>
+<tr><td><code>ethlambda_validator_validators_slashed</code></td><td>Gauge</td><td>Loaded keys the chain reports slashed (their <code>validator.slashed</code>), as of the last epoch refresh. Should read zero forever: a slashed key gets no more proposer, attester or aggregation duties, and its setup is likely to put the other keys at risk. See <a href="./cli.html#slashed-validators">Slashed validators</a></td></tr>
 <tr><td><code>ethlambda_validator_duties_held</code></td><td>Gauge</td><td>Attester duties currently scheduled</td></tr>
 <tr><td><code>ethlambda_validator_attestations_published_total</code></td><td>Counter</td><td>Attestations a beacon node accepted</td></tr>
 <tr><td><code>ethlambda_validator_attestation_failures_total</code></td><td>Counter</td><td>Slots whose attestation duty failed and returned</td></tr>
 <tr><td><code>ethlambda_validator_attestation_deadline_missed_total</code></td><td>Counter</td><td>Slots whose duty never returned in time and was abandoned. Points at a slow or hung beacon node rather than a rejected attestation</td></tr>
-<tr><td><code>ethlambda_validator_attestations_refused_total</code></td><td>Counter</td><td>Signatures deliberately not attempted, because this process had already signed a conflicting attestation for that validator. Should normally read zero</td></tr>
+<tr><td><code>ethlambda_validator_attestations_refused_total</code></td><td>Counter</td><td>Signatures deliberately not attempted, because slashing protection judged the attestation unsafe or could not record it. Should normally read zero</td></tr>
 <tr><td><code>ethlambda_validator_signing_failures_total</code></td><td>Counter</td><td>Signatures attempted and failed</td></tr>
 <tr><td><code>ethlambda_validator_blocks_proposed_total</code></td><td>Counter</td><td>Blocks signed and accepted by a beacon node</td></tr>
 <tr><td><code>ethlambda_validator_blocks_broadcast_not_imported_total</code></td><td>Counter</td><td>Blocks a node broadcast but could not import into its own database, which is what a 202 means. A subset of <code>blocks_proposed_total</code>, not a failure: the block reached the network. Points at that node’s execution layer</td></tr>
-<tr><td><code>ethlambda_validator_blocks_refused_total</code></td><td>Counter</td><td>Blocks deliberately not signed, because this process had already proposed that slot for that validator. Should normally read zero</td></tr>
+<tr><td><code>ethlambda_validator_blocks_refused_total</code></td><td>Counter</td><td>Blocks deliberately not signed, because slashing protection judged the block unsafe or could not record it. Should normally read zero</td></tr>
 <tr><td><code>ethlambda_validator_block_proposal_failures_total</code></td><td>Counter</td><td>Proposal duties that did not end in a published block, including ones abandoned for overrunning</td></tr>
 <tr><td><code>ethlambda_validator_envelopes_published_total</code></td><td>Counter</td><td>Execution payload envelopes a beacon node accepted for blocks this client proposed (gloas)</td></tr>
 <tr><td><code>ethlambda_validator_envelope_failures_total</code></td><td>Counter</td><td>Proposed gloas blocks whose self-built envelope was not published. The block is out and the proposal counts as made, but the slot’s payload is withheld, so this is the failure that costs the payload. Should read zero</td></tr>
 <tr><td><code>ethlambda_validator_payload_attestations_published_total</code></td><td>Counter</td><td>Payload timeliness committee votes a beacon node accepted (gloas)</td></tr>
-<tr><td><code>ethlambda_validator_payload_attestation_failures_total</code></td><td>Counter</td><td>Slots whose payload timeliness committee duty did not result in published votes</td></tr>
+<tr><td><code>ethlambda_validator_payload_attestation_failures_total</code></td><td>Counter</td><td>Slots whose payload timeliness committee duty did not result in published votes. A vote withheld because every node’s last sync probe said syncing or optimistic is not counted</td></tr>
 <tr><td><code>ethlambda_validator_sync_committee_messages_published_total</code></td><td>Counter</td><td>Sync committee messages a beacon node accepted</td></tr>
-<tr><td><code>ethlambda_validator_sync_committee_failures_total</code></td><td>Counter</td><td>Slots whose sync committee message duty ended in an error or ran past its slot. A head the node reports optimistic is not a failure: nothing is signed</td></tr>
+<tr><td><code>ethlambda_validator_sync_committee_failures_total</code></td><td>Counter</td><td>Slots whose sync committee message duty ended in an error or ran past its slot. A head the node reports optimistic, or every node’s last sync probe saying syncing or optimistic, is not a failure: nothing is signed</td></tr>
 <tr><td><code>ethlambda_validator_sync_contributions_published_total</code></td><td>Counter</td><td>Sync committee contributions this client published as an aggregator. Bursty, like <code>aggregates_published_total</code></td></tr>
 <tr><td><code>ethlambda_validator_sync_contribution_failures_total</code></td><td>Counter</td><td>Sync aggregation duties that ended in an error or ran past their slot. A subnet with no contribution to fetch is skipped and not counted</td></tr>
 <tr><td><code>ethlambda_validator_sync_duties_held</code></td><td>Gauge</td><td>Sync committee duties held for the current period</td></tr>
+<tr><td><code>ethlambda_validator_attestation_outcomes_total</code></td><td>Counter</td><td>Attestation duties by <code>validator</code> and <code>outcome</code> (<code>published</code>, <code>failed</code>). See <a href="#per-validator-outcomes">Per-validator outcomes</a></td></tr>
+<tr><td><code>ethlambda_validator_proposal_outcomes_total</code></td><td>Counter</td><td>Proposal duties by <code>validator</code> and <code>outcome</code> (<code>published</code>, <code>failed</code>)</td></tr>
+<tr><td><code>ethlambda_validator_sync_committee_message_outcomes_total</code></td><td>Counter</td><td>Sync committee message duties by <code>validator</code> and <code>outcome</code> (<code>published</code>, <code>failed</code>)</td></tr>
+<tr><td><code>ethlambda_validator_payload_attestation_outcomes_total</code></td><td>Counter</td><td>Payload timeliness committee votes by <code>validator</code> and <code>outcome</code> (<code>published</code>, <code>failed</code>) (gloas)</td></tr>
+<tr><td><code>ethlambda_validator_proposal_checks_total</code></td><td>Counter</td><td>Blocks this client handed to a beacon node, by <code>validator</code> and by which block the canonical chain held at their slot four slots later: <code>result</code> is <code>canonical</code>, <code>replaced</code>, <code>orphaned</code> or <code>unknown</code></td></tr>
+<tr><td><code>ethlambda_validator_doppelganger_detecting</code></td><td>Gauge</td><td>Keys doppelganger protection still withholds attestations and blocks for (<code>--enable-doppelganger-protection</code>). Non-zero for two to three epochs after a start or an import, then zero; a key that stays here has no validator index yet, or its beacon nodes keep failing the liveness query. Always zero with the protection off</td></tr>
+<tr><td><code>ethlambda_validator_doppelganger_check_failures_total</code></td><td>Counter</td><td>Doppelganger checks (one a slot while any key is withheld) that got no liveness answer, because a query failed or every beacon node was syncing. Only a failure at an epoch’s last slot costs anything: it pushes the withheld keys’ first signature back an epoch, and is logged at error. A count that climbs every slot is a beacon node that does not serve <code>/eth/v1/validator/liveness</code>, or one that is down</td></tr>
 <tr><td><code>ethlambda_validator_aggregates_published_total</code></td><td>Counter</td><td>Aggregates accepted by a beacon node. Bursty rather than steady: a validator is selected a few times a day, so hours at zero are normal for a small deployment</td></tr>
 <tr><td><code>ethlambda_validator_aggregation_failures_total</code></td><td>Counter</td><td>Aggregation duties that ended in no published aggregate, including ones abandoned for overrunning the slot</td></tr>
 <tr><td><code>ethlambda_validator_fee_recipient_mismatches_total</code></td><td>Counter</td><td>Blocks paying execution rewards to an address this client did not request. Should read zero forever; a non-zero value means every proposal is paying somewhere else</td></tr>
+<tr><td><code>ethlambda_validator_builder_registrations_sent_total</code></td><td>Counter</td><td>Builder registrations a beacon node accepted (<code>--builder-proposals</code>)</td></tr>
+<tr><td><code>ethlambda_validator_builder_registration_failures_total</code></td><td>Counter</td><td>Registration batches no beacon node accepted. A missed registration costs at most a builder block, never a duty</td></tr>
+<tr><td><code>ethlambda_validator_proposer_preferences_published_total</code></td><td>Counter</td><td>Signed proposer preferences a beacon node accepted, counted once per preference, when the first node accepts it (re-sends to nodes that missed it do not count). Published for every proposal from the epoch before gloas, whether or not <code>--builder-proposals</code> is set</td></tr>
+<tr><td><code>ethlambda_validator_proposer_preferences_failures_total</code></td><td>Counter</td><td>Proposer preference sends some beacon node refused or did not answer (one count per preference per attempt, re-sends included, so a node that keeps refusing shows up here even while another accepts). After a restart with other settings, a node holding the preference signed before it refuses the new one every slot until the slot starts, so a steady climb then is expected rather than a fault. So is one while the beacon nodes follow different heads: a node whose dependent root differs from the one the duties came from refuses the preference until the root changes or the slot starts. The next slot retries; a node that misses a preference never gossips it, and until some node accepts it, builders’ bids for its slot are ignored. A send whose slot started before the nodes answered is not counted</td></tr>
+<tr><td><code>ethlambda_validator_proposer_preferences_duty_fetch_failures_total</code></td><td>Counter</td><td>v2 proposer-duty fetches no beacon node answered (one count per target epoch per attempt). Without the duties no preference is signed for that epoch; a syncing node, or one without the v2 endpoint, shows up here</td></tr>
+<tr><td><code>ethlambda_validator_blinded_blocks_proposed_total</code></td><td>Counter</td><td>Blinded blocks a beacon node handed to its builder. A subset of <code>blocks_proposed_total</code></td></tr>
+<tr><td><code>ethlambda_validator_blinded_blocks_unconfirmed_total</code></td><td>Counter</td><td>Blinded blocks the beacon node did not confirm (a 5xx other than 503, or no answer once connected), which the relay may still have published. Not retried, since a second block for the slot would be an equivocation</td></tr>
 <tr><td><code>ethlambda_validator_block_publication_delay_seconds</code></td><td>Histogram</td><td>Slot start to block accepted. Its buckets are tighter than the attestation histogram’s, because a block is due at the slot boundary rather than a third of the way in</td></tr>
-<tr><td><code>ethlambda_validator_beacon_node_available</code></td><td>Gauge</td><td>1 when a beacon node answered the last duty refresh or attestation</td></tr>
-<tr><td><code>ethlambda_validator_signing_duration_seconds</code></td><td>Histogram</td><td>Time to sign one slot’s batch, store read lock included</td></tr>
-<tr><td><code>ethlambda_validator_publication_delay_seconds</code></td><td>Histogram</td><td>Slot start to attestations accepted. The headline health number: it should sit near the one-third-slot duty offset</td></tr>
+<tr><td><code>ethlambda_validator_slots_skipped_syncing_total</code></td><td>Counter</td><td>Slots in which nothing was signed because every beacon node that answered the slot’s sync probe (<code>/eth/v1/node/syncing</code>, a sixth of a slot before the boundary) reported syncing or optimistic. Should read zero once the nodes are synced; a steady climb is a node that stays syncing or on an optimistic head, usually because its execution client is behind. Nodes that did not answer are not counted against the slot, so this stays flat while every node is down. See <a href="./cli.html#the-per-slot-sync-check">The per-slot sync check</a></td></tr>
+<tr><td><code>ethlambda_validator_beacon_node_available</code></td><td>Gauge</td><td>1 when at least one configured beacon node answered its latest sync probe neither syncing nor optimistic, and that probe is at most two slots old. 0 before the first probe answers, and while every node is down, syncing or optimistic, which includes every slot the sync check withholds. Set on every scrape from the per-node probe records <code>/health</code> reads, so it follows the nodes rather than the last duty: a failed attestation no longer sets it to 0, and a node that comes back sets it to 1 within a slot, without waiting for the next epoch’s refresh</td></tr>
+<tr><td><code>ethlambda_validator_healthy</code></td><td>Gauge</td><td>1 when <code>/health</code> answers <code>200</code>, 0 when it answers <code>503</code>: the client has run a duty refresh whose attester schedule reaches the current epoch, at least one beacon node is usable, and the last slashing-protection write went through. Set on every scrape from the same report <code>/health</code> answers with, so an alert on it and a probe of the endpoint cannot disagree. 0 while the client is starting. See <a href="./cli.html#metrics">Metrics</a> for the checks</td></tr>
+<tr><td><code>ethlambda_validator_beacon_node_clock_offset_seconds</code></td><td>Gauge</td><td>Each beacon node’s clock minus this client’s, labelled <code>node</code> by its position in <code>--beacon-nodes</code> (from 0), so positive means this client’s clock is behind. Set from every answer to the sync probe: the median of the node’s last three <code>Date</code> header samples once three are kept from the last six slots, good to about a second. When the node’s <code>head_slot</code> and <code>sync_distance</code> put it in another slot than this client, the value is held to at least the offset that allows, so a <code>Date</code> written by something else (a reverse proxy) cannot hide it; that offset is also the value until three samples are kept, or for a node that sends no <code>Date</code>. Otherwise 0. Every node the client warns about reads at least 1.5 in absolute value on 12 s slots, so alert there: a <code>Date</code> warning needs 2, and a warning from the slots alone shows the least offset they prove, which for this client being behind is about the probe’s lead before the boundary less the round trip (about 1.9 s; a sixth of a slot in general, so lower the threshold on shorter slots). A synced node’s <code>Date</code> estimate stays within about a second. Unlike the other series, a node’s is absent until its first answer, and again from a probe it does not answer until one it does. See <a href="./cli.html#clock-checks">Clock checks</a></td></tr>
+<tr><td><code>ethlambda_validator_clock_steps_total</code></td><td>Counter</td><td>Steps of half a second or more, forward or back, of this client’s wall clock against its monotonic clock, checked once per pass of the duty loop and each logged at warn with its size. A host suspended under the client counts as a forward step. Should read zero once time sync has settled</td></tr>
+<tr><td><code>ethlambda_validator_signing_duration_seconds</code></td><td>Histogram</td><td>Time a duty waited for its batch of signatures. With local keys that is the signing itself. With keys in a remote signer it is the batch’s slowest answer, round trip and verification included, and at most the 2 s signing budget, so a sample in the top bucket means a signer that did not answer in time</td></tr>
+<tr><td><code>ethlambda_validator_remote_signer_request_duration_seconds</code></td><td>Histogram</td><td>Time one signing request to a remote signer took, from sending it to its answer or failure, not counting the wait for one of the signer’s 64 request slots. The number to watch for a slow signer; empty when every key is local</td></tr>
+<tr><td><code>ethlambda_validator_slashing_protection_write_seconds</code></td><td>Histogram</td><td>Time to durably write the slashing-protection record, once per slot’s attestation batch and once per block, before signing. Milliseconds on a local disk; worth an alert above about a second, since the duty waits for it and a write held past 3 s is refused</td></tr>
+<tr><td><code>ethlambda_validator_slashing_protection_write_failures_total</code></td><td>Counter</td><td>Slashing-protection writes that failed, each leaving its messages unsigned. Should read zero; anything else points at the disk under <code>--validators-dir</code></td></tr>
+<tr><td><code>ethlambda_validator_publication_delay_seconds</code></td><td>Histogram</td><td>Slot start to attestations accepted. The headline health number: it should sit shortly after the slot’s block arrives, and no later than just past the one-third-slot duty offset, where it sits for a slot whose block came late or not at all, or with <code>--disable-event-stream</code></td></tr>
+<tr><td><code>ethlambda_validator_duty_triggers_total</code></td><td>Counter</td><td>What started each slot’s duty, once per duty per slot. <code>duty</code>: <code>attestation</code>, <code>sync_committee_message</code>, <code>payload_attestation</code>. <code>trigger</code>: <code>event</code> (a beacon node’s <code>head</code> for the slot, or its <code>execution_payload_available</code> for the vote, borne out by the node’s answer), <code>deadline</code> (no event for the slot before the offset: every slot with <code>--disable-event-stream</code> or the streams down) or <code>mismatch</code> (an event the node’s answer did not bear out, or had not answered by the offset, so the duty waited for its offset after all). A steady <code>mismatch</code> share points at beacon nodes that disagree with each other, or payloads announced and not seen present</td></tr>
+<tr><td><code>ethlambda_validator_event_streams_open</code></td><td>Gauge</td><td>Beacon node event streams open: one per node for <code>head</code>, and one more per node for <code>execution_payload_available</code> on a network that schedules gloas. A stream missing from that count costs its node’s early starts, not a duty</td></tr>
 </tbody>
 </table>
 </div>
@@ -1020,13 +1331,17 @@ different causes, and the distinction is the reason they are separate series:
 second points at the beacon nodes; a rise in the third points at the clock or
 the duty schedule and is worth investigating even though the attestation was
 correctly suppressed.</p>
-<p>The proposal series split the same way, plus one that is neither a success nor
+<p>The proposal series split the same way, plus two that are neither a success nor
 a failure. <code>blocks_proposed_total</code> counts blocks a node accepted;
 <code>block_proposal_failures_total</code> counts duties that produced none;
 <code>blocks_refused_total</code> counts blocks deliberately not signed. Between them,
 <code>blocks_broadcast_not_imported_total</code> counts blocks that did reach the network
 but that the node answering could not import, which is a beacon-node fault
-rather than a validator one and is why it is not folded into either.</p>
+rather than a validator one and is why it is not folded into either.
+<code>blinded_blocks_unconfirmed_total</code> is the other: a blinded block the node did
+not confirm, which the relay may still have published. It is not in
+<code>blocks_proposed_total</code> nor in the publication delay histogram, and it is not a
+failure either.</p>
 <p>Gloas adds two pairs. A gloas proposal ends in a block and then an envelope,
 and the envelope’s failure does not fail the proposal: <code>blocks_proposed_total</code>
 counts the block, and <code>envelope_failures_total</code> the reveal that did not follow.
@@ -1040,6 +1355,60 @@ ones worth alerting on at any non-zero value rather than on a rate:
 guards caught a duty they judged unsafe, and <code>fee_recipient_mismatches_total</code>
 means blocks are being proposed that pay someone else. <code>envelope_failures_total</code>
 belongs with them on a gloas network.</p>
+<h3 id="per-validator-outcomes"><a class="header" href="#per-validator-outcomes">Per-validator outcomes</a></h3>
+<p>Five series carry a <code>validator</code> label: the four <code>*_outcomes_total</code> and
+<code>proposal_checks_total</code> (<code>crates/validator/src/performance.rs</code>). Each duty a
+service takes up counts once, as <code>published</code> when a beacon node accepted the
+message, and as <code>failed</code> otherwise: the node refused it or did not answer, the
+signature failed, slashing protection refused it, or the duty ran past its
+deadline. What the unlabelled series count as neither is neither here too: a
+duty doppelganger protection withholds, an attestation for a key deleted since
+the schedule was fetched (once the slot’s attestation data was fetched; a
+failed fetch, or one still out at the end of the slot, counts every duty of
+the slot <code>failed</code>), every duty of a slot the per-slot sync check withholds
+(<code>slots_skipped_syncing_total</code>), a sync committee message or payload vote
+when no beacon node has a head that is not optimistic,
+a payload vote for a slot the node knows no block for, and a blinded block the
+node did not confirm.</p>
+<p>The label is the validator’s index for the first 64 validators an outcome is
+recorded for, which keep it for the life of the process, and <code>other</code> for every
+validator after them. A client with thousands of keys therefore has at most 65
+series per outcome, and <code>sum without (validator) (...)</code> is always the client’s
+total. The <code>other</code> series exist from startup. A validator’s own are all created
+at zero when it takes its label, with its first outcome, so every outcome after
+that one is an increase <code>rate()</code> and <code>increase()</code> see; the first is the series’
+starting value. Past 64 keys, which validators get their own label depends on
+which had a duty first, so it can change from one run to the next. A label is
+never given back: a key the keymanager deletes keeps its own, and once 64
+validators have had one, a key imported later is counted under <code>other</code> until
+the client restarts.</p>
+<p>A batch a node accepted only in part is counted under <code>other</code>: its accepted part
+as <code>published</code>, the rest as <code>failed</code>. The node’s answer names the positions it
+refused, which the client logs, but <code>submit_attestations</code> and its sync committee
+and payload vote counterparts return a count, so no validator is credited with
+an outcome that may be another’s.</p>
+<p><code>proposal_checks_total</code> counts one check of each block this client handed to a
+node, made when the fourth slot after the block’s starts, through
+<code>GET /eth/v1/beacon/headers/{slot}</code>. That includes an unconfirmed blinded block,
+a blinded block still publishing when the proposal stopped waiting unless the
+node then refused it, and a full block whose publish ran past the proposal’s
+deadline. It runs on a task of its own, so it never delays a duty. <code>canonical</code>
+means the canonical chain holds this block at the slot, <code>replaced</code> another
+block, <code>orphaned</code> none (a 404, or a node answering with the block before the
+slot), and <code>unknown</code> that no node answered. The first node to answer is believed, so a node four
+slots behind the chain that does not report itself syncing reads as <code>orphaned</code>.
+Each check is also logged, at info when canonical and at warn otherwise.</p>
+<p>These series count what the client attempted, not what the chain did with it:
+an accepted attestation that was never included, or was included with the wrong
+head, reads <code>published</code>. That answer is in the standard rewards endpoints
+(<code>/eth/v1/beacon/rewards/attestations/{epoch}</code>; see <a href="./rpc.html#rewards"><code>rpc.md</code></a>).</p>
+<p>The same cap governs the log. When the first outcome of an epoch is recorded,
+every earlier epoch is summarized at info: one <code>Validator epoch summary</code> line
+per labelled validator with an outcome in it, each duty as <code>published/attempted</code>,
+and one more line for <code>other</code> when it has any. Its <code>validators</code> field counts the
+validators <code>other</code> covers: those past the cap, and those of a batch accepted in
+part. So a client writes at most 65 of these lines an epoch however many keys it
+holds.</p>
 <h2 id="troubleshooting"><a class="header" href="#troubleshooting">Troubleshooting</a></h2>
 <h3 id="docker-desktop-on-macos"><a class="header" href="#docker-desktop-on-macos">Docker Desktop on MacOS</a></h3>
 <p>lean-quickstart uses the host network mode for Docker containers, which is a problem on MacOS.
@@ -1053,7 +1422,7 @@ To work around this, enable the <a href="https://docs.docker.com/enterprise/secu
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                             </a>
 
-                            <a rel="next prefetch" href="checkpoint_sync.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="telemetry.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                             </a>
 
@@ -1067,7 +1436,7 @@ To work around this, enable the <a href="https://docs.docker.com/enterprise/secu
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
                     </a>
 
-                    <a rel="next prefetch" href="checkpoint_sync.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="telemetry.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
                     </a>
             </nav>

@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5c34d081.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-dd44a827.js"></script>
+        <script src="toc-9a57c7a9.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -235,16 +235,14 @@ first post-fork blocks are in file <code>F+1</code>, which is why CI chains <cod
 <tr><th>Network</th><th>altair</th><th>bellatrix</th><th>capella</th><th>deneb</th><th>electra</th><th>fulu</th><th>gloas</th></tr>
 </thead>
 <tbody>
-<tr><td>mainnet</td><td>290 (not in CI, see Known limits)</td><td>566</td><td>758</td><td>1053</td><td>1422</td><td>1607</td><td>n/a</td></tr>
+<tr><td>mainnet</td><td>290 (not in CI, see Known limits)</td><td>566</td><td>758</td><td>1053</td><td>1422</td><td>1607</td><td>1975</td></tr>
 <tr><td>sepolia</td><td>in era 0</td><td>in era 0</td><td>222</td><td>518</td><td>869</td><td>1065</td><td>1379</td></tr>
-<tr><td>hoodi</td><td>genesis</td><td>genesis</td><td>genesis</td><td>genesis</td><td>8</td><td>198</td><td>n/a</td></tr>
+<tr><td>hoodi</td><td>genesis</td><td>genesis</td><td>genesis</td><td>genesis</td><td>8</td><td>198</td><td>561</td></tr>
 </tbody>
 </table>
 </div>
-<p>An era whose closing state is at or past a fork this build cannot process
-(Sepolia gloas, era 1379 and later) is refused up front with the last
-replayable era named. The check reads <code>GLOAS_FORK_EPOCH</code> from the network’s
-<code>config.yaml</code>, which <code>Config</code> itself drops.</p>
+<p>Gloas eras replay from the blocks alone: a block carries its parent’s execution
+requests, so the state transition never needs the payload envelopes.</p>
 <h2 id="command-line"><a class="header" href="#command-line">Command line</a></h2>
 <pre><code>ethlambda replay-era --network &lt;mainnet|sepolia|hoodi|dir&gt; --era-dir &lt;dir&gt; \
     --era &lt;N&gt; [--era &lt;N2&gt; ...] [--download] [--max-blocks K] [--report &lt;path.json&gt;]
@@ -258,7 +256,7 @@ replayable era named. The check reads <code>GLOAS_FORK_EPOCH</code> from the net
 <tr><td><code>--network</code></td><td>Resolved like <code>beacon</code>’s: a built-in name or a directory of published files. Its <code>CONFIG_NAME</code> names the era files and the host</td></tr>
 <tr><td><code>--era-dir</code></td><td>Where <code>&lt;config-name&gt;-&lt;NNNNN&gt;-&lt;8 hex&gt;.era</code> files are read from and downloaded to</td></tr>
 <tr><td><code>--era</code></td><td>Repeatable. A number, or <code>latest</code> (newest era the host lists; needs <code>--download</code>)</td></tr>
-<tr><td><code>--download</code></td><td>Fetch missing files from <code>https://&lt;network&gt;.era.nimbus.team/</code>, matching the <code>&lt;network&gt;-&lt;NNNNN&gt;-</code> prefix in the index page. Written to <code>.part</code>, renamed on success</td></tr>
+<tr><td><code>--download</code></td><td>Fetch missing files from <code>https://&lt;network&gt;.era.nimbus.team/</code>, matching the <code>&lt;network&gt;-&lt;NNNNN&gt;-</code> prefix in the index page, read up to 16 MiB. Written to <code>.part</code>, renamed on success. A stalled or dropped transfer gets up to 10 attempts in all, each resuming where the last stopped; a reply that is not the rest of the file is an error</td></tr>
 <tr><td><code>--max-blocks</code></td><td>Smoke mode: stop the era after K applied blocks. Per-block checks still run; the end-of-era checks are skipped and reported as <code>skipped</code>. Takes a single <code>--era</code>; combining it with several is a CLI error, since a smoke run stops mid-era and cannot chain</td></tr>
 <tr><td><code>--report</code></td><td>JSON array with one entry per era: network, era, <code>blocks_applied</code>, <code>blocks_already_in_state</code>, <code>skipped_empty_slots</code>, <code>elapsed_secs</code>, <code>apply_secs</code>, <code>mean_ms_per_block</code>, the oracle checks with their outcome, and <code>error</code></td></tr>
 </tbody>
@@ -272,11 +270,13 @@ writing the report. A mismatch names the era, slot, expected and actual roots.</
 indices first and then seeks to single records, so a file is never held in memory
 whole; only the one state being decoded is.</p>
 <h2 id="ci"><a class="header" href="#ci">CI</a></h2>
-<p><code>.github/workflows/era_replay.yml</code> runs on pushes to <code>main</code> that touch the
-state transition, the types, the ssz-tree or the era module, and on manual
-dispatch. It builds nothing: it waits for <code>docker_publish.yaml</code>’s
+<p><code>.github/workflows/era_replay.yml</code> runs every four hours on the latest <code>main</code>
+commit, and on manual dispatch. It does not run per push, since a full replay
+takes hours; a scheduled run still in progress finishes before the next starts.
+It builds nothing: it waits for <code>release.yaml</code>’s
 <code>ghcr.io/lambdaclass/ethlambda:sha-&lt;7&gt;</code> tag and runs <code>replay-era</code> in it, one job
-per entry:</p>
+per entry. A commit whose release run was replaced while queued never gets an
+image, so a scheduled run falls back to the first later commit on <code>main</code> that has one:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -284,16 +284,18 @@ per entry:</p>
 </thead>
 <tbody>
 <tr><td>mainnet</td><td>566, 758, 1053, 1422, 1607+1608, latest (full eras)</td></tr>
-<tr><td>sepolia</td><td>222, 518, 869, 1065+1066, 1378 (full eras)</td></tr>
-<tr><td>hoodi</td><td>8, 198+199, latest (full eras, need the #648 cache, see Known limits)</td></tr>
+<tr><td>sepolia</td><td>222, 518, 869, 1065+1066, 1379, 1380 (full eras)</td></tr>
+<tr><td>hoodi</td><td>8, 198+199, 561+562, latest (full eras, need the #648 cache, see Known limits)</td></tr>
 </tbody>
 </table>
 </div>
 <p>Hoodi era 8 is the last deneb blocks, with the electra upgrade (epoch 2048) in
 our closing <code>process_slots</code>; <code>198+199</code> is the fulu upgrade (epoch 50688) plus
-the first fulu era.</p>
-<p>Each job uploads its <code>report.json</code>; a failed push run posts the commit, the
-failing entries and the run URL to Slack. Manual dispatch takes an <code>image</code> and
+the first fulu era, and <code>561+562</code> is the same for gloas (epoch 143616). Sepolia
+1379 and 1380 are not chained, see Known limits.</p>
+<p>Each job uploads its <code>report.json</code>. A scheduled run’s result goes to Slack through
+<code>ci_slack_notifications.yml</code>: a failure lists the commit that was replayed, each failing entry
+with the step it failed at, and the run URL. Manual dispatch takes an <code>image</code> and
 an <code>eras</code> override of space-separated <code>network:era[+era...][@K]</code> entries, where
 <code>@K</code> adds <code>--max-blocks K</code> (single era only), e.g.
 <code>mainnet:290 hoodi:199 hoodi:9@512</code>.</p>
@@ -306,6 +308,12 @@ total-active-balance cache from #648, a deneb-era block costs about 4.6 s
 against 0.65 s on mainnet, because <code>get_base_reward_per_increment</code> scans the
 whole registry once per attestation (<code>stf/deneb.rs:359</code>,
 <code>stf/electra.rs:764</code>). A full era would then exceed the job limit.</li>
+<li><strong>Sepolia’s gloas upgrade does not replay.</strong> Sepolia forked on 2026-10-06,
+before consensus-specs #5808 made <code>upgrade_to_gloas</code> clear the fork slot’s
+<code>execution_payload_availability</code> bit. We implement the current rule, so
+<code>1379+1380</code> chained rejects the first gloas block (slot 11296768) on its state
+root. Each era passes on its own, since 1380 then starts from the stored gloas
+state. Hoodi forked after the change, so <code>561+562</code> covers the upgrade.</li>
 <li><strong>Smoke runs do not cross fork boundaries.</strong> A <code>--max-blocks</code> run stops
 mid-era, so it never reaches the closing <code>process_slots</code> where the upgrade
 runs, and it skips the end-of-era checks. The CI matrix has no smoke entries;

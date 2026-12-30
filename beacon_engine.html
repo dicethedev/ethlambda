@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5c34d081.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-dd44a827.js"></script>
+        <script src="toc-9a57c7a9.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -191,7 +191,7 @@ and the <code>verify_and_notify_new_payload</code> half of each fork’s <code>p
 The wire is
 <a href="https://github.com/ethereum/execution-apis/tree/main/src/engine"><code>execution-apis/src/engine</code></a>.</p>
 <h2 id="which-methods-and-why-so-few"><a class="header" href="#which-methods-and-why-so-few">Which methods, and why so few</a></h2>
-<p>Six:</p>
+<p>Seven:</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -204,28 +204,38 @@ The wire is
 <tr><td><code>engine_forkchoiceUpdatedV4</code></td><td>amsterdam</td><td>The same, from a gloas head on; also carries the node’s custody columns</td></tr>
 <tr><td><code>engine_exchangeCapabilities</code></td><td>common</td><td>Startup handshake</td></tr>
 <tr><td><code>engine_getClientVersionV1</code></td><td>identification</td><td>Log what the execution client is</td></tr>
+<tr><td><code>engine_getBlobsV2</code></td><td>osaka</td><td>Rebuild a held fulu block’s custody columns, or the sampled columns a gloas envelope waits on, from the execution client’s blob pool</td></tr>
 </tbody>
 </table>
 </div>
 <p>Osaka introduces <strong>no new <code>newPayload</code></strong>. Its own document adds only
-<code>engine_getPayloadV5</code> and <code>engine_getBlobsV2</code>/<code>V3</code>; <code>engine_newPayloadV5</code> belongs
+<code>engine_getPayloadV5</code> and <code>engine_getBlobsV2</code>/<code>V3</code>, of which this node calls
+<code>engine_getBlobsV2</code> (see <a href="#blobs-from-the-execution-client">Blobs from the execution client</a>); <code>engine_newPayloadV5</code> belongs
 to Amsterdam, where gloas’s envelope import uses it. So the Osaka-current call for a payload is prague’s V4, and the
 Osaka-current fork choice notification is cancun’s V3. Amsterdam’s pair (newPayload V5, forkchoiceUpdated V4) is
 used from gloas on; the startup handshake warns when the execution client does not advertise either, but only on a network whose schedule includes gloas.</p>
-<p>Three method families a full client would have are deliberately absent:</p>
+<p>Two method families a full client would have are deliberately absent:</p>
 <ul>
-<li><strong><code>engine_getPayload*</code> outside the gloas path.</strong> The follower itself never
-asks an execution client to start building a block, so its own
-<code>forkchoiceUpdated</code> calls carry <code>null</code> payload attributes. Block production for
-a validator client (<code>produceBlockV3</code> for fulu, <code>produceBlockV4</code> for gloas) does:
+<li><strong><code>engine_getPayload*</code> outside block production.</strong> The follower asks an
+execution client to build only for a proposal of a validator client it
+serves (for every slot’s proposer with <code>--always-prepare-payload</code>), so the
+<code>forkchoiceUpdated</code> calls that follow its head carry <code>null</code> payload
+attributes. Block production for a validator client
+(<code>produceBlockV3</code> for fulu, <code>produceBlockV4</code> for gloas) does:
 <code>forkchoiceUpdatedV3</code> with <code>PayloadAttributesV3</code> then <code>engine_getPayloadV5</code>
 before gloas, and <code>forkchoiceUpdatedV4</code> with <code>PayloadAttributesV4</code> (V3’s fields
-plus <code>slotNumber</code> and <code>targetGasLimit</code>, the parent bid’s gas limit) then
-<code>engine_getPayloadV6</code> (<code>ExecutionPayloadV4</code>, with <code>blockAccessList</code> and
-<code>slotNumber</code>) from gloas on. The handshake warns when a gloas network’s
-execution client does not advertise <code>engine_getPayloadV6</code>.</li>
-<li><strong><code>engine_getBlobs*</code>.</strong> There is no blob-pool fetch path here; data columns come
-from peers over the network.</li>
+plus <code>slotNumber</code> and <code>targetGasLimit</code>: the gas target of the proposer’s
+signed preferences when the builder market holds them, else the parent bid’s
+gas limit) then <code>engine_getPayloadV6</code> (<code>ExecutionPayloadV4</code>, with
+<code>blockAccessList</code> and <code>slotNumber</code>) from gloas on, through the client’s
+<code>forkchoice_updated_v4_with_attributes</code> and <code>get_payload_v6</code>
+(<code>BuiltGloasPayload</code>, in <code>crates/net/engine</code>). The handshake warns when a gloas network’s
+execution client does not advertise <code>engine_getPayloadV6</code>. The chain actor
+sends that <code>forkchoiceUpdated</code> with attributes a third of a slot ahead, for
+a proposer a validator client registered (every proposer with
+<code>--always-prepare-payload</code>), with the same safe and finalized hashes as the
+head’s own update, and block production collects the build with
+<code>getPayload</code>; see the <code>payload_attributes</code> event in <a href="rpc.html"><code>rpc.md</code></a>.</li>
 <li><strong><code>engine_getPayloadBodies*</code>.</strong> Nothing consumes them.</li>
 </ul>
 <p>Blocks before electra are not asked about at all. This node checkpoint-syncs onto
@@ -264,6 +274,85 @@ specification puts that failure. The transition is run even when the verdict is
 already <code>INVALIDATED</code>, which costs one merkleization on a path that should never
 run and buys the failure arriving where a reviewer checks this code against the
 specification.</p>
+<h3 id="the-transition-runs-while-the-answer-is-in-flight"><a class="header" href="#the-transition-runs-while-the-answer-is-in-flight">The transition runs while the answer is in flight</a></h3>
+<p>With an execution client, <code>process_block</code> does not wait idle for the answer. It
+builds the request on the actor (copying only the payload, never the block),
+sends it from a spawned task so the HTTP exchange keeps progressing, and runs
+<code>fork_choice::speculate_transition</code> on the actor meanwhile: the block’s state
+transition against its parent’s post-state, with the engine assumed valid. The
+import then costs <code>max(engine wait, transition)</code> instead of their sum. Every
+block’s transition is computed this way, ahead of <code>on_block</code>: one with no
+request to send (no execution client, pre-merge, gloas) runs it on its own,
+and its <code>PayloadValidity::NotRequired</code> verdict always lets it stand in.</p>
+<p>That needs the spawned task to run on another thread while the actor computes,
+and in the node it does: the chain actor runs on <code>Backend::Thread</code>, whose thread
+blocks on a multi-thread tokio runtime of its own, and the task runs on that
+runtime’s workers. On a current-thread runtime (a <code>#[tokio::test]</code> calling
+<code>process_block</code> directly) the request only leaves at the <code>await</code>, so the two add
+up again: the same result, without the gain.</p>
+<p>Why that is the transition <code>on_block</code> would run: <code>on_block</code> derives the
+<code>ExecutionEngine</code> from the verdict in one place, <code>invalid()</code> for <code>INVALIDATED</code>
+and <code>valid()</code> for <code>NOT_REQUIRED</code>, <code>VALID</code> and optimistic alike, and the
+transition reads nothing else off the store except content-keyed caches. What
+keeps it harmless:</p>
+<ul>
+<li>A block <code>on_block</code> would refuse before its own transition gets no
+speculation: one already imported, a gloas block whose parent’s full payload
+is not verified, one from the future, one at or before the finalized epoch’s
+first slot, or one whose parent is off the finalized chain.
+<code>speculate_transition</code> runs the same guard functions <code>on_block</code> does
+(<code>check_parent_payload</code>, <code>check_timely_and_on_the_finalized_chain</code>) before
+transitioning anything. A block fetched over req/resp carries no
+gossip-checked signature, and the transition checks the signature only after
+advancing the parent’s state to the block’s slot, so without this such a
+block could make the actor run that advance where <code>on_block</code> would have
+refused it for free.</li>
+<li>The result is a local value (<code>SpeculativeTransition</code>). The block, its
+post-state and its fork choice records reach neither the store nor the network
+until <code>on_block_speculative</code> accepts it, and that runs every check <code>on_block</code>
+makes, unchanged and in the same order. Computing it can write two cache
+entries, both keyed by a checkpoint: an epoch-crossing block’s boundary
+balances, built from the parent’s state alone, and an epoch’s first block’s
+own checkpoint balances, built from its post-state. Both are entries
+<code>on_block</code> would write, and right whatever becomes of the block; for one that
+never imports (an <code>INVALID</code> verdict) the second is an entry nothing reads, in
+a bounded cache.</li>
+<li>The argument above rests on the actor handling one message at a time, which
+no type enforces. Builds with debug assertions (the test suite’s
+<code>release-fast</code> among them) therefore run the transition again whenever a
+speculation is used and panic unless both agree on the outcome and the
+post-state root.</li>
+<li>It stands in for the transition only when it was computed for this block’s
+root and parent root and the verdict is not <code>INVALIDATED</code>. For <code>INVALIDATED</code>
+it is dropped and <code>on_block</code> recomputes with <code>invalid()</code>, so the invalidation
+path is the one described above, unchanged. The decision is
+<code>SpeculativeTransition::stands_in_for</code>, which compares the speculation’s
+engine with <code>PayloadValidity::execution_engine</code>, the function <code>on_block</code> picks
+its own engine with, and the actor counts <code>used</code> with that same call.</li>
+<li>A block that ends up held (no verdict, or <code>SYNCING</code>/<code>ACCEPTED</code> for a block
+that is not an optimistic candidate) drops it. The attempt is counted in
+<code>lean_engine_speculation_total{outcome}</code>.</li>
+<li>A panicked or cancelled request task holds the block too, since there is no
+verdict, but it is a fault in this node rather than in the execution client:
+it is logged as an error and is not counted in <code>lean_engine_no_verdict_total</code>.</li>
+<li>The request task is aborted if the import is dropped before the answer is
+read, so an abandoned import never leaves a request running out its retry
+ladder.</li>
+<li>Reading the parent’s state for the speculation never panics the actor: a
+storage error there skips the speculation, and <code>on_block</code> meets the same error
+on its own lookup.</li>
+</ul>
+<p>The overlap shows in the import timing tree: the transition that ran during the
+round trip is reported under <code>cl</code> (used or discarded), <code>on_block</code> after the
+verdict under <code>store</code>, and <code>el_wait</code> reports only what the question cost beyond
+the transition: building the request (a copy of the payload) and the wait that
+was left once the transition finished, the request’s construction alone when
+the answer was already in. Without an execution client, and for forks that have
+no request to send (pre-merge, gloas), the transition still runs ahead of
+<code>on_block</code>, on its own, and is reported under <code>cl</code>; nothing overlaps, and
+<code>el_wait</code> is zero. How long the execution client itself took to answer is
+<code>lean_engine_new_payload_seconds{outcome}</code>, timed around every <code>engine_newPayload*</code>
+request this module sends (<code>timed_new_payload</code>), a gloas envelope’s included.</p>
 <h2 id="the-verdicts"><a class="header" href="#the-verdicts">The verdicts</a></h2>
 <p><code>optimistic-sync.md</code> groups the five wire statuses into three outcomes:</p>
 <div class="table-wrapper">
@@ -284,9 +373,11 @@ suite proves it: its one case, <code>from_syncing_to_invalid</code>, has a <code
 take the head from a <code>VALID</code> one on attestation weight, and then requires the
 head to fall back when the <code>SYNCING</code> branch turns out to be invalid.</p>
 <p>An invalidated block leaves fork choice by having its <code>LiveChain</code> index row
-deleted. That is sufficient because <code>Store::block_index()</code> is the only source
-<code>filter_block_tree</code>, <code>compute_node_weights</code> and <code>walk_head</code> read: a root with no
-row contributes no weight to any ancestor and can never be walked to. The block
+deleted. That is sufficient because <code>Store::block_index()</code> is the only block
+source <code>filter_block_tree</code>, <code>compute_node_weights</code> and <code>walk_head</code> read: a root
+with no row contributes no weight to any ancestor and can never be walked to.
+The deletion also marks the store’s cached fork-choice weights stale, so the next
+head computation rebuilds them without the removed blocks. The block
 and its state stay in their own tables, so an operator can still inspect what
 was rejected.</p>
 <p>That an <code>INVALIDATED</code> block is never imported is enforced on the verdict itself,
@@ -349,7 +440,7 @@ payload is the last valid one, and only the branch that was rejected may die.</p
 </thead>
 <tbody>
 <tr><td>An execution hash found on this chain</td><td>The child of the block carrying it</td></tr>
-<tr><td>All zeroes</td><td>The deepest indexed ancestor carrying a payload</td></tr>
+<tr><td>All zeroes</td><td>The earliest indexed ancestor carrying a payload</td></tr>
 <tr><td><code>null</code>, or a hash not on this chain</td><td>The rejected block itself</td></tr>
 </tbody>
 </table>
@@ -361,17 +452,39 @@ cannot find a block satisfying
 behave the same as if <code>latestValidHash</code> was <code>null</code>”. A checkpoint-synced follower
 meets this whenever the named block is below its anchor.</p>
 <h3 id="the-finality-floor"><a class="header" href="#the-finality-floor">The finality floor</a></h3>
-<p>A condemned root at or below the finalized checkpoint is refused: the log says
-so and nothing is removed. Obeying it would delete every <code>LiveChain</code> row from
-finality upward, after which <code>get_head</code> fails its “block_root in store.blocks”
-check on every call and the node can only report that it cannot compute a head
-until its database is rebuilt.</p>
-<p>The all-zeroes row above is what reaches this without anyone naming a finalized
-block: the walk it describes stops where the execution hash cache does, and that
-cache is bounded by finality, so its deepest entry is the finalized block
-itself. An execution client condemning finalized history means it and this node
-disagree about what is final, which is an operator emergency rather than
-something to resolve by emptying fork choice.</p>
+<p>The walk above stops at finality. The finalized block keeps its execution hash
+in the cache, so an all-zeroes answer (or one naming a payload below finality)
+reaches it whenever the chain carries payloads. The first two rows then answer
+the earliest block strictly above finality instead: every unfinalized block of
+the refused branch goes and the head moves to a branch the verdict said nothing
+about, while finalized history stays and the log says that the verdict reached
+it. An all-zeroes answer about a gloas payload is resolved the same way
+(<code>beacon_payloads::resolve_invalid_payload</code>), with the same finality test
+(<code>fork_choice::is_at_or_below_finality</code>). That walk ends at the finalized
+payload, so a hash naming one below it is not on the chain, and condemns the
+payload asked about alone.</p>
+<p>Under that sits a floor: <code>invalidate_subtree</code> refuses a condemned root at or
+below the finalized checkpoint. The walk only hands it one when the block the
+verdict is about is itself finalized. Obeying it would delete every <code>LiveChain</code> row from finality
+upward, after which <code>get_head</code> fails its “block_root in store.blocks” check on
+every call and the node can only report that it cannot compute a head until its
+database is rebuilt. Either way an execution client condemning finalized history
+means it and this node disagree about what is final, which is an operator
+emergency rather than something to resolve by emptying fork choice.</p>
+<h3 id="what-an-evicted-block-leaves-behind"><a class="header" href="#what-an-evicted-block-leaves-behind">What an evicted block leaves behind</a></h3>
+<p>Removal deletes the block’s <code>LiveChain</code> row and records <code>INVALID</code> for it. Its
+block row, its post-state and its Beacon API summary stay, and each of those
+reads as “imported” somewhere. <code>Store::is_evicted_block</code> tells such a block: a
+stored post-state and a recorded verdict, above finality, with no <code>LiveChain</code>
+row. The chain actor refuses a second copy of it, a child of it and its gloas
+envelope; gossip ignores columns and envelopes naming it (<code>block_invalidated</code>);
+and <code>Store::has_admitted_block</code> answers <code>false</code>, so no peer or API request is
+served it. Whatever was already waiting on it (blocks held for their parent, its
+payload or their columns, and envelopes) is dropped with every verdict that
+evicts (<code>discard_blocks_held_on_evicted_parents</code>).</p>
+<p>A gloas block whose <em>own</em> payload was refused is not one of these. The verdict
+is about the payload, and the block stays in fork choice with its EMPTY branch,
+so it is still served to peers that need it for that branch.</p>
 <h2 id="gloas"><a class="header" href="#gloas">Gloas</a></h2>
 <p>A gloas block commits to a builder’s bid and the payload arrives later in a
 <code>SignedExecutionPayloadEnvelope</code>, so the execution client judges the envelope,
@@ -392,7 +505,7 @@ refuse anyway.</p>
 <tr><td><code>SYNCING</code>, <code>ACCEPTED</code></td><td>Applied and recorded <code>SYNCING</code> (not yet validated); a later <code>forkchoiceUpdated</code> <code>VALID</code> promotes it</td></tr>
 <tr><td><code>INVALID</code> with a <code>latestValidHash</code></td><td>The payload is invalid: not applied, so the block’s FULL node never exists; the block and its EMPTY branch stay</td></tr>
 <tr><td><code>INVALID</code> with a null <code>latestValidHash</code>, or <code>INVALID_BLOCK_HASH</code></td><td>The envelope’s contents do not hash to the block hash it claims: only that envelope is refused, since the builder’s real one may still arrive</td></tr>
-<tr><td>no answer after the retry ladder</td><td>Kept (it is consensus-valid) and asked again once a slot</td></tr>
+<tr><td>An engine error: no answer after the retry ladder, or an RPC error (never retried)</td><td>Kept (it is consensus-valid) and asked again once a slot</td></tr>
 </tbody>
 </table>
 </div>
@@ -408,19 +521,167 @@ only and releases the rest once that ask is answered, so an unreachable client
 costs one retry ladder per slot however many envelopes wait. This is the gloas
 counterpart of the limitation below, and unlike a block the envelope is not
 dropped.</p>
+<h2 id="blobs-from-the-execution-client"><a class="header" href="#blobs-from-the-execution-client">Blobs from the execution client</a></h2>
+<p>A fulu block is held until its custody data columns are stored. Gossip usually
+delivers them within a fraction of a second, but the execution client may
+already have every blob the block commits to, since the blob transactions went
+through its pool first. The fulu p2p spec (“Distributed blob publishing using
+blobs retrieved from local execution-layer client”) says honest nodes SHOULD
+ask <code>engine_getBlobsV2</code> on receiving a valid <code>beacon_block</code> or
+<code>data_column_sidecar</code> from gossip, and turn a complete answer into data columns.
+The code is <code>crates/blockchain/src/beacon_blobs.rs</code>.</p>
+<p><strong>When it fires.</strong> On the first data-availability hold of a block
+(<code>hold_block_for_columns</code>), when all of these hold: the block is fulu, it
+commits to at least one blob, <code>--execution-endpoint</code> is set, the block is at
+most <code>MAX_ASK_AGE_SLOTS</code> (4) slots behind the store’s clock, and it passes
+<code>precheck_block</code> against its parent’s post-state (expected proposer and
+proposer signature). Any source qualifies (gossip, or a by-root answer). A
+redelivery of a held root does not ask again.</p>
+<p>The age bound is what keeps range sync out. Every block it delivers is older
+than the slot it arrives in, and a catch-up holds them by the batch, so asking
+for each would be an unbounded fan-out of prechecks on the chain actor, engine
+calls and cell computations. Such a block’s columns are asked of peers as soon
+as it is held, so it does not wait for a redrive either way. How often the
+execution client would still hold an older block’s blobs is not measured.</p>
+<p>The age bound limits which slots qualify, not how many blocks: a peer answering
+by root can hand over any number of distinct roots for a recent slot. So an ask
+is also admitted against a budget, before the precheck runs:
+<code>MAX_ASKS_PER_SLOT</code> (4) per block slot, spent whether or not the precheck
+passes, and <code>MAX_ASKS_IN_FLIGHT</code> (4) at once, held from the engine call through
+the cell computation and the chain checks. That bounds the BLS verifications
+this ask adds on the chain actor and the blocking-pool work a flood of roots
+can buy. A root whose signature fails never gets that far: the import runs the
+same precheck before it holds a block (<code>precheck_before_waiting</code>) and refuses
+it instead. What reaches the budget was signed by the validator it names,
+which past the parent state’s proposer lookahead need not be the slot’s
+proposer (see below). The cost: such roots that arrive first can spend a
+slot’s budget before the genuine block, which is then left to gossip and the
+peer asks, where a miss leaves it anyway. Skips are counted in
+<code>lean_engine_get_blobs_skipped_total{reason}</code>.</p>
+<p>The precheck is a filter, not the guard: the built columns go through every
+chain check before they are published (see the build below). Since the import
+ran it before the hold, it repeats a check the block has already passed, at one
+more BLS verification per first hold of a block that would be asked about. It
+cannot catch everything: past the parent state’s proposer lookahead,
+<code>precheck_block</code> checks the signature against whichever validator the block
+names, not that this validator is the slot’s proposer.</p>
+<p><strong>The call.</strong> One attempt with a 1 s timeout (<code>ENGINE_GET_BLOBS_TIMEOUT</code>, the
+value <code>osaka.md</code> gives the method), outside the retry ladder. The call races
+gossip delivery of the same columns, and a retry after the ladder’s first
+backoff would land after that race is decided. A miss leaves the block to
+gossip and the per-slot peer asks, which is where it was anyway. The answer is
+all-or-nothing: <code>null</code> means the execution client lacks at least one blob (or is
+syncing), and counts as a miss.</p>
+<p><strong>V2, not V3.</strong> V3 answers partially, but a column holds one cell from every
+blob, so a partial blob set builds no complete column, and this node has no
+partial-column assembly.</p>
+<p><strong>The build.</strong> On a full answer, a blocking task first re-checks that the block
+was not imported meanwhile and which custody columns are still missing from the
+store, then builds only those (cells and sidecars) off the async runtime and off
+the chain actor. Still in that task, the sidecars then go through the chain
+checks a fetched column gets (<code>ChainPrechecks</code>, then one <code>kzg_verdicts</code> batch):
+the signed header, including the expected proposer past the lookahead,
+finalized ancestry, the inclusion proof, and the KZG proofs. Only the ones that
+pass go on. The spec says a node SHOULD skip verifying blobs from its own
+execution client; this one does not (see <code>docs/spec_deviations.md</code>).</p>
+<p><strong>The hand-over.</strong> The sidecars go to p2p through the existing
+<code>check_data_column_sidecars</code>, with <code>SidecarOrigin::ExecutionLayer</code>. p2p runs no
+checks of its own on that origin, since the chain actor’s task ran them. p2p
+records each column in the gossip seen cache first (so a
+copy gossip delivers later is ignored, and a column gossip already accepted is
+not published twice), publishes the newly recorded ones on their subnet topics
+if and only if this node is subscribed to them, which here means its custody
+columns, and forwards one batch to the chain actor. The chain actor stores the
+columns and releases the held block through the usual completeness check.</p>
+<p>One copy gossip delivers is not ignored: the identical column, received just
+before and still in validation when the execution-layer copy is recorded.
+Gossipsub put its message id in the duplicate cache on arrival, so our publish
+of the same bytes was refused as a duplicate and sent nothing; ignoring the
+gossip copy too would relay the column to no one. p2p remembers the message ids
+it published (<code>engine_columns::PublishedColumns</code>), and a gossip verdict under
+one of them keeps its <code>Accept</code>.</p>
+<pre><code>hold (1st, recent) -&gt; engine_getBlobsV2       1 s, one attempt
+                       |-- null / error  -&gt; count; gossip and peer asks carry on
+                       '-- every blob    -&gt; build missing custody columns
+                                            (block imported meanwhile? stop)
+                                            chain checks, KZG included
+                                            (refused -&gt; count, drop)
+                                                  |
+                         check_data_column_sidecars(ExecutionLayer)
+                                                  |
+   p2p: seen cache -&gt; publish on subscribed subnets -&gt; forward one batch
+                                                  |
+   chain actor: store columns -&gt; release the held block
+</code></pre>
+<p><strong>Trust.</strong> Nothing the execution client returns is taken on trust. A blob that
+is not the one a commitment names, or a wrong proof, fails the KZG batch, and
+the columns built from it are counted in
+<code>lean_engine_blob_columns_refused_total</code> and dropped: never published, never
+recorded seen, never stored. That matters beyond peer score. A stored column
+keeps every other copy of it out (gossip and the fetch checks answer
+<code>AlreadyStored</code>), and block import trusts what is stored, so a column taken on
+trust would either stop its block for good or import it on data nobody
+verified. The block then waits for gossip and the peer asks, as on a miss. The
+price is one KZG batch over the custody columns per hit, on the blocking pool,
+before the columns are published.</p>
+<p><strong>Gloas.</strong> Data availability moves from the block to the payload envelope, and
+gloas keeps fulu’s rule unchanged, so the ask fires when an envelope is first
+held for its sampled columns (<code>hold_envelope_awaiting_columns</code>), under the same
+age bound and ask budget. The commitments are the block’s bid’s. There is no
+proposer precheck: an envelope waits on columns only once its block has
+imported and the envelope’s own signature has verified. The sidecars are built
+in gloas’s container (<code>gloas_data_column_sidecars</code>, named by the block, no
+header or inclusion proof), only the sampled columns still missing are kept,
+and they go through the same chain checks and the same hand-over, p2p recording
+them in its gloas seen cache (<code>seen_block_columns</code>). <code>engine_getBlobsV2</code> is
+still the method at Amsterdam: its execution-apis spec restricts only
+<code>newPayloadV4</code>, <code>getPayloadV5</code> and <code>forkchoiceUpdatedV3</code> by fork, and
+<code>getBlobsV4</code> (cells) is optional. A gossip copy of one of those columns whose
+verdict was held for its block (<code>deferred_columns</code>) keeps the <code>Accept</code> the
+recheck would otherwise lose to <code>AlreadyStored</code>, for the reason above.</p>
+<p><strong>Not done.</strong></p>
+<ul>
+<li>No ask when a sidecar arrives, only on a block’s first hold or an envelope’s.</li>
+<li>A gloas block is not asked about before its envelope arrives, although its
+bid already names the commitments.</li>
+<li>Partial columns (see V3 above).</li>
+</ul>
+<p><strong>Metrics.</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Metric</th><th>Reads</th></tr>
+</thead>
+<tbody>
+<tr><td><code>lean_engine_get_blobs_total{outcome}</code></td><td>Attempts: <code>hit</code>, <code>miss</code>, <code>error</code></td></tr>
+<tr><td><code>lean_engine_get_blobs_skipped_total{reason}</code></td><td>Holds not asked about, the ask budget spent: <code>slot_budget</code>, <code>in_flight</code></td></tr>
+<tr><td><code>lean_engine_get_blobs_duration_seconds</code></td><td>One round trip, whatever the outcome</td></tr>
+<tr><td><code>lean_engine_blobs_to_columns_seconds</code></td><td>Cell computation plus sidecar build</td></tr>
+<tr><td><code>lean_engine_blob_columns_refused_total{reason}</code></td><td>Built columns the chain checks refused, by rule (<code>kzg</code>, <code>wrong_proposer</code>, …); any of these points at the execution client or a forged block</td></tr>
+<tr><td><code>lean_data_columns_from_execution_layer_total{result}</code></td><td>What p2p did with each column: <code>published</code>, <code>no_digest</code>, <code>already_seen</code>, <code>not_custody</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>A high <code>miss</code> rate means the execution client’s pool does not have the blobs.
+That is normal while the execution client is syncing.</p>
 <h2 id="forkchoiceupdated"><a class="header" href="#forkchoiceupdated"><code>forkchoiceUpdated</code></a></h2>
 <p>Sent once after every head recompute, which is once per import cascade and once
 per tick, not once per block. It is sent even when nothing moved: an execution
 client doing state sync needs to keep being fed a recent head or its sync cannot
 converge.</p>
-<p>Its three hashes come from the cached execution hash of the head, the justified
-checkpoint’s root and the finalized checkpoint’s root. A root with no cached hash
-contributes the zero hash, which is a meaningful value here rather than an
-absence: EIP-3675 requires <code>finalized_block_hash</code> to be zero before a
-post-transition block is finalized, and the specification’s own
-<code>get_safe_execution_block_hash</code> returns zero when no payload is justified yet. A
-follower whose <em>head</em> has no cached hash is still sitting on its checkpoint
-anchor and sends nothing at all.</p>
+<p>Its three hashes come from the cached execution hash of the head, the root of
+the block the Fast Confirmation Rule last confirmed (see
+<a href="beacon_stf.html#fast-confirmation-rule"><code>beacon_stf.md</code></a>) and the finalized
+checkpoint’s root. The rule’s confirmed root starts at the finalized block and
+is updated once per slot, in the same tick, before this call. Between two runs
+an import can move the head off the confirmed block’s chain, and the finalized
+block is sent as safe until the head is back on it (see <code>docs/spec_deviations.md</code>,
+“<code>forkchoiceUpdated</code> for a gloas head”; the rule applies on every fork). A root with no
+cached hash contributes the zero hash, which is a meaningful value here rather
+than an absence: EIP-3675 requires <code>finalized_block_hash</code> to be zero before a
+post-transition block is finalized, and a confirmed block before the merge has
+no payload. A follower whose <em>head</em> has no cached hash is still sitting on its
+checkpoint anchor and sends nothing at all.</p>
 <p>The cache is pruned to the unfinalized window on every tick and every import,
 with the finalized checkpoint’s own root exempted by name. The slot bound alone
 does not reach it: a checkpoint is stored as its epoch’s start slot, while its
@@ -431,9 +692,9 @@ execution client advancing its own finalized block for the life of the process.<
 <p>For a gloas head the hashes come from bids rather than from a cached payload
 hash: the head node’s <code>bid.block_hash</code> when it is FULL and its
 <code>bid.parent_block_hash</code> when it is EMPTY, the finalized block’s
-<code>bid.parent_block_hash</code>, and the justified block’s <code>bid.parent_block_hash</code> as
-the safe hash. The last is a fallback, since the specification builds the safe
-hash on fast confirmation, which the follower does not run. The call is V4 with
+<code>bid.parent_block_hash</code>, and the confirmed block’s <code>bid.parent_block_hash</code> as
+the safe hash (the specification’s gloas <code>get_safe_execution_block_hash</code>: only
+the parent payload of a confirmed beacon block is safe). The call is V4 with
 the node’s custody columns. A head whose payload status has not been computed
 yet (the first moments after a restart) sends nothing.</p>
 <p>The response carries a <code>PayloadStatusV1</code> of its own, and that is the channel by
@@ -457,9 +718,10 @@ or tick.</p>
 authentication, so an endpoint without a secret is refused at startup, before
 anything binds or connects. Clap cannot express “both or neither” across two
 optional flags, so the pairing is checked once, in <code>From&lt;BeaconOptions&gt;</code>.</p>
+<p>Blob fetching has no flag of its own: it is on whenever <code>--execution-endpoint</code> is set.</p>
 <p>With <strong>neither</strong> flag, the follower contacts no execution client and every block
 gets <code>PayloadValidity::NotRequired</code>, which is exactly what it did before any of
-this existed.</p>
+this existed. The node logs a warning at startup.</p>
 <p>Authentication is HMAC-SHA256 over a JOSE header and a claim set whose only
 member is <code>iat</code>. Execution clients accept about a minute of skew either way; a
 fresh token is minted per request rather than cached, because minting is two
@@ -474,7 +736,15 @@ cosmetic mismatch into an outage.</p>
 <code>ENGINE_TIMEOUT</code> and a backoff starting at <code>ENGINE_INITIAL_BACKOFF</code> and doubling.
 An RPC <em>error</em> is not retried: that is the execution client answering, with a
 refusal but an answer, so asking again would get the same refusal and burn the
-ladder for nothing.</p>
+ladder for nothing. An answer of more than 128 MiB (<code>MAX_ANSWER_BYTES</code>) is a failed
+attempt, and an RPC error’s message is kept on one line, up to 1 KiB of it.</p>
+<p><code>engine_getPayloadV5</code> and <code>engine_getPayloadV6</code> have no ladder: one attempt at
+<code>ENGINE_GET_PAYLOAD_TIMEOUT</code> (1 s). execution-apis #958 removed the method’s
+timeout (“MUST respond immediately”, and the consensus client “MAY abort such a
+call at its own discretion”); 1 s is the value it replaced and what Nimbus and
+Prysm (before gloas) use, where Lighthouse and Teku allow 2 s. A retry could not
+deliver the slot’s payload in time, and an execution client may stop the build
+once it has served the call.</p>
 <p>After the last attempt the block is <strong>dropped</strong>. <code>optimistic-sync.md</code> requires
 exactly that much (“a consensus engine MUST NOT import the block and MUST NOT
 apply it to the fork choice store”), but nothing here re-drives the call

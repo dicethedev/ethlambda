@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-5c34d081.js";
+            window.path_to_searchindex_js = "searchindex-bd0db460.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-dd44a827.js"></script>
+        <script src="toc-9a57c7a9.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -205,7 +205,9 @@ and the <a href="./beacon_engine.html">execution layer pairing</a>.</li>
 <a href="./metrics.html">Prometheus metrics</a>, <a href="./checkpoint_sync.html">checkpoint sync</a>,
 and the <a href="./fork_choice_visualization.html">fork choice visualization</a> served
 by the API.</li>
-<li><strong>Development</strong> collects notes for contributors, starting with the
+<li><strong>Development</strong> collects notes for contributors: the
+<a href="./development.html">development guide</a> (code layout, <code>make</code> workflow, coding
+conventions, test layout and dependency rules), and the
 <a href="./spec_deviations.html">spec deviations</a> where ethlambda departs from leanSpec (Lean
 Chain) or consensus-specs (Beacon Chain).</li>
 </ul>
@@ -222,7 +224,7 @@ into the rendered output:</p>
 </ul>
 <h2 id="community"><a class="header" href="#community">Community</a></h2>
 <ul>
-<li><strong>Telegram</strong>: <a href="https://t.me/lambdaconsensus">ethlambda group</a>, where we post daily updates; drop by to ask questions or chat about anything Lean-related.</li>
+<li><strong>Telegram</strong>: <a href="https://t.me/ethlambda">ethlambda group</a>, where we post daily updates; drop by to ask questions or chat about anything Lean-related.</li>
 <li><strong>X (Twitter)</strong>: <a href="https://twitter.com/ethlambda_lean">@ethlambda_lean</a> for occasional updates.</li>
 <li><strong>Weekly community call</strong>: every Friday, streamed live on <a href="https://x.com/class_lambda">@class_lambda</a>; the call link is posted on Telegram beforehand.</li>
 <li><strong>Ecosystem coordination</strong>: the <a href="https://github.com/ethereum/pm/issues?q=is%3Aissue+%22PQ+Interop%22+in%3Atitle">PQ Interop calls</a> on <code>ethereum/pm</code> cover cross-client Lean Ethereum work and related updates; the meeting links are posted on each issue.</li>
@@ -238,6 +240,9 @@ For comparison and cross-client testing:</p>
 <li><a href="https://github.com/geanlabs/gean">gean</a> (Go)</li>
 <li><a href="https://github.com/Pier-Two/lantern">Lantern</a> (C)</li>
 </ul>
+<p>They share the <a href="https://github.com/leanEthereum/leanSpec">leanSpec</a> Python reference
+specification, whose fixtures the spec tests run, and multi-client devnets are run with
+<a href="https://github.com/blockblaz/lean-quickstart">lean-quickstart</a>.</p>
 
                     </main>
 
